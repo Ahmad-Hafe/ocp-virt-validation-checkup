@@ -67,7 +67,8 @@ cleanup_verify_vm() {
 trap cleanup_verify_vm EXIT
 
 echo "Booting test VM '${test_vm_name}' from golden image to verify SSH (clone size ${clone_size})..."
-if ! oc create -n "${NS}" -f - <<VMEOF
+# Capture UID from create output so EXIT cleanup works even if a later get fails.
+test_vm_uid=$(oc create -n "${NS}" -o jsonpath='{.metadata.uid}' -f - <<VMEOF
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
 metadata:
@@ -118,15 +119,14 @@ spec:
             requests:
               storage: ${clone_size}
 VMEOF
-then
+) || {
   echo "ERROR: Failed to create SSH verification VM" >&2
+  test_vm_uid=""
   exit 1
-fi
-
-test_vm_uid=$(oc get vm "${test_vm_name}" -n "${NS}" --request-timeout="${OC_REQUEST_TIMEOUT}" \
-  -o jsonpath='{.metadata.uid}' 2>/dev/null || echo "")
+}
 if [ -z "${test_vm_uid}" ]; then
-  echo "ERROR: Failed to read UID of verification VM '${test_vm_name}'" >&2
+  echo "ERROR: Create succeeded but returned empty UID for verification VM '${test_vm_name}'" >&2
+  oc delete vm "${test_vm_name}" -n "${NS}" --ignore-not-found --wait=false 2>/dev/null || true
   exit 1
 fi
 

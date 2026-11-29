@@ -154,7 +154,8 @@ cleanup_pipeline_sa() {
 }
 
 # Delete a failed/aborted PipelineRun and its fixed-name storage before retrying.
-# Returns 0 when the PipelineRun is confirmed gone; 1 if it still exists.
+# Returns 0 when the PipelineRun is positively NotFound and storage is cleared; 1 otherwise.
+# A generic oc-get failure (timeout/auth) is NOT treated as deletion — do not touch disks then.
 cleanup_failed_pipelinerun_for_retry() {
   local prn="$1"
   echo "Deleting PipelineRun ${prn} before retry..."
@@ -164,10 +165,18 @@ cleanup_failed_pipelinerun_for_retry() {
   local pr_confirmed_gone=false
   local check_attempt
   for check_attempt in 1 2 3; do
-    if ! oc get pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
-        --request-timeout="${OC_REQUEST_TIMEOUT}" &>/dev/null; then
+    local get_err=""
+    if get_err=$(oc get pipelinerun "${prn}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+        --request-timeout="${OC_REQUEST_TIMEOUT}" -o name 2>&1); then
+      # Still present
+      :
+    elif echo "${get_err}" | grep -qiE 'not found|NotFound'; then
       pr_confirmed_gone=true
       break
+    else
+      echo "ERROR: Could not confirm PipelineRun ${prn} deletion (lookup failed: ${get_err})."
+      echo "Aborting retry without deleting ISO/root disks — they may still be in use."
+      return 1
     fi
     [ "${check_attempt}" -lt 3 ] && sleep 10
   done
@@ -182,6 +191,25 @@ cleanup_failed_pipelinerun_for_retry() {
     --ignore-not-found --wait=true --timeout=60s --request-timeout="${OC_REQUEST_TIMEOUT}" || true
   oc delete pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
     --ignore-not-found --wait=true --timeout=60s --request-timeout="${OC_REQUEST_TIMEOUT}" || true
+
+  # Confirm fixed-name storage is gone before the next attempt.
+  local leftover
+  for leftover in \
+      "dv/${GOLDEN_IMAGE_NAME}-iso" \
+      "dv/${GOLDEN_IMAGE_NAME}" \
+      "pvc/${GOLDEN_IMAGE_NAME}"; do
+    local kind="${leftover%%/*}"
+    local obj="${leftover#*/}"
+    local leftover_err=""
+    if leftover_err=$(oc get "${kind}" "${obj}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+        --request-timeout="${OC_REQUEST_TIMEOUT}" -o name 2>&1); then
+      echo "ERROR: ${leftover} still exists after cleanup. Aborting retry."
+      return 1
+    elif ! echo "${leftover_err}" | grep -qiE 'not found|NotFound'; then
+      echo "ERROR: Could not confirm ${leftover} deletion (${leftover_err}). Aborting retry."
+      return 1
+    fi
+  done
   return 0
 }
 
@@ -418,7 +446,8 @@ verify_ssh_on_golden_image() {
   trap cleanup_verify_vm RETURN
   echo "Booting test VM '${test_vm_name}' from golden image to verify SSH (clone size ${clone_size})..."
 
-  if ! oc create -n "${GOLDEN_IMAGE_NAMESPACE}" -f - <<VMEOF
+  # Capture UID from create output so cleanup works even if a later get fails.
+  test_vm_uid=$(oc create -n "${GOLDEN_IMAGE_NAMESPACE}" -o jsonpath='{.metadata.uid}' -f - <<VMEOF
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
 metadata:
@@ -471,15 +500,15 @@ spec:
             requests:
               storage: ${clone_size}
 VMEOF
-  then
+) || {
     echo "ERROR: Failed to create SSH verification VM"
+    test_vm_uid=""
     return 1
-  fi
-  test_vm_uid=$(oc get vm "${test_vm_name}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
-    --request-timeout="${OC_REQUEST_TIMEOUT}" \
-    -o jsonpath='{.metadata.uid}' 2>/dev/null || echo "")
+  }
   if [ -z "${test_vm_uid}" ]; then
-    echo "ERROR: Failed to read UID of verification VM '${test_vm_name}'"
+    echo "ERROR: Create succeeded but returned empty UID for verification VM '${test_vm_name}'"
+    # Best-effort delete by name — we know create returned success for this unique name.
+    oc delete vm "${test_vm_name}" -n "${GOLDEN_IMAGE_NAMESPACE}" --wait=false 2>/dev/null || true
     return 1
   fi
 
