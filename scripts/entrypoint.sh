@@ -186,10 +186,15 @@ PROGRESS_WATCHER_PID=""
 # Only clean up what the current run created.
 # EULA gate: if this run didn't create the namespace, don't touch it.
 # Label gate: if the namespace isn't tool-labeled, it belongs to the user (BYOI).
+WINDOWS_CLEANUP_DONE=false
 cleanup_windows_resources() {
+    if [ "${WINDOWS_CLEANUP_DONE}" == "true" ]; then
+        return
+    fi
     if [ "${ACCEPT_WINDOWS_EULA}" != "true" ]; then
         return
     fi
+    WINDOWS_CLEANUP_DONE=true
     cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}"
 }
 
@@ -220,8 +225,21 @@ cleanup_and_forward_signal() {
     exit 1
 }
 
-# Set trap to cleanup and forward signals
+# Also clean Windows resources on ordinary nonzero exits (suite failures under set -e).
+# Preserve the original status; INT/TERM path above exits 1 after its own cleanup.
+entrypoint_exit_cleanup() {
+    local ec=$?
+    if [[ -n "${PROGRESS_WATCHER_PID}" ]] && kill -0 "${PROGRESS_WATCHER_PID}" 2>/dev/null; then
+        kill "${PROGRESS_WATCHER_PID}" 2>/dev/null || true
+        wait "${PROGRESS_WATCHER_PID}" 2>/dev/null || true
+    fi
+    cleanup_windows_resources
+    exit "${ec}"
+}
+
+# Set traps: signals for graceful suite stop; EXIT for suite failures and normal end.
 trap cleanup_and_forward_signal INT TERM
+trap entrypoint_exit_cleanup EXIT
 
 ALLOWED_TEST_SUITES="compute|network|storage|ssp|tier2"
 if [[ ! "$TEST_SUITES" =~ ^($ALLOWED_TEST_SUITES)(,($ALLOWED_TEST_SUITES))*$ ]]; then
