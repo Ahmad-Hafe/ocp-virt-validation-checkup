@@ -21,7 +21,6 @@ STORAGE_CAPABILITIES=${STORAGE_CAPABILITIES:-""}
 ACCEPT_WINDOWS_EULA=${ACCEPT_WINDOWS_EULA:-"false"}
 WIN_IMAGE_DOWNLOAD_URL=${WIN_IMAGE_DOWNLOAD_URL:-""}
 TEKTON_PIPELINE_VERSION=${TEKTON_PIPELINE_VERSION:-""}
-PRIMARY_NETWORK_BINDING_PLUGIN=${PRIMARY_NETWORK_BINDING_PLUGIN:-""}
 
 # Calculate storage size based on test suites (2Gi per suite, 10Gi for tier2)
 IFS=',' read -ra TEST_SUITES_ARRAY <<< "${TEST_SUITES}"
@@ -112,14 +111,6 @@ if [[ -n "${STORAGE_CAPABILITIES}" ]]; then
     exit 1
   fi
 fi
-
-# Validate PRIMARY_NETWORK_BINDING_PLUGIN format (must be a valid plugin name: alphanumeric, '-', '.')
-if [[ -n "${PRIMARY_NETWORK_BINDING_PLUGIN}" && ! "${PRIMARY_NETWORK_BINDING_PLUGIN}" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
-  echo "Error: Invalid PRIMARY_NETWORK_BINDING_PLUGIN value: '${PRIMARY_NETWORK_BINDING_PLUGIN}'"
-  echo "Expected: a valid plugin name (alphanumeric characters, '-', '.', must start with alphanumeric)"
-  exit 1
-fi
-
 
 # Namespace
 cat <<EOF
@@ -233,8 +224,6 @@ spec:
               value: "${WIN_IMAGE_DOWNLOAD_URL}"
             - name: TEKTON_PIPELINE_VERSION
               value: "${TEKTON_PIPELINE_VERSION}"
-            - name: PRIMARY_NETWORK_BINDING_PLUGIN
-              value: "${PRIMARY_NETWORK_BINDING_PLUGIN}"
           volumeMounts:
             - name: results-volume
               mountPath: /results
