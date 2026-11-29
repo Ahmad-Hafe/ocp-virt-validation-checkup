@@ -38,17 +38,36 @@ if [ "${DV_PHASE}" != "Succeeded" ]; then
   exit 1
 fi
 
-test_vm_name="win-ssh-verify-$$"
+clone_size=$(oc get pvc "${NAME}" -n "${NS}" --request-timeout="${OC_REQUEST_TIMEOUT}" \
+  -o jsonpath='{.status.capacity.storage}' 2>/dev/null || echo "")
+if [ -z "${clone_size}" ]; then
+  clone_size=$(oc get pvc "${NAME}" -n "${NS}" --request-timeout="${OC_REQUEST_TIMEOUT}" \
+    -o jsonpath='{.spec.resources.requests.storage}' 2>/dev/null || echo "")
+fi
+if [ -z "${clone_size}" ]; then
+  clone_size="60Gi"
+fi
+
+test_vm_name="win-ssh-verify-$(date +%s)-${RANDOM}"
 test_dv_name="${test_vm_name}-dv"
+test_vm_uid=""
 
 cleanup_verify_vm() {
-  echo "Cleaning up test VM..."
-  oc delete vm "${test_vm_name}" -n "${NS}" --ignore-not-found --wait=false 2>/dev/null || true
+  if [ -z "${test_vm_uid}" ]; then
+    return
+  fi
+  local current_uid
+  current_uid=$(oc get vm "${test_vm_name}" -n "${NS}" --request-timeout="${OC_REQUEST_TIMEOUT}" \
+    -o jsonpath='{.metadata.uid}' 2>/dev/null || echo "")
+  if [ -n "${current_uid}" ] && [ "${current_uid}" == "${test_vm_uid}" ]; then
+    echo "Cleaning up test VM..."
+    oc delete vm "${test_vm_name}" -n "${NS}" --ignore-not-found --wait=false 2>/dev/null || true
+  fi
 }
 trap cleanup_verify_vm EXIT
 
-echo "Booting test VM '${test_vm_name}' from golden image to verify SSH..."
-oc apply -n "${NS}" -f - <<VMEOF
+echo "Booting test VM '${test_vm_name}' from golden image to verify SSH (clone size ${clone_size})..."
+if ! oc create -n "${NS}" -f - <<VMEOF
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
 metadata:
@@ -97,8 +116,19 @@ spec:
           accessModes: ["ReadWriteOnce"]
           resources:
             requests:
-              storage: 20Gi
+              storage: ${clone_size}
 VMEOF
+then
+  echo "ERROR: Failed to create SSH verification VM" >&2
+  exit 1
+fi
+
+test_vm_uid=$(oc get vm "${test_vm_name}" -n "${NS}" --request-timeout="${OC_REQUEST_TIMEOUT}" \
+  -o jsonpath='{.metadata.uid}' 2>/dev/null || echo "")
+if [ -z "${test_vm_uid}" ]; then
+  echo "ERROR: Failed to read UID of verification VM '${test_vm_name}'" >&2
+  exit 1
+fi
 
 dv_timeout=1200
 dv_elapsed=0
@@ -148,9 +178,12 @@ sleep 10
 
 launcher_pod=""
 for lp_attempt in 1 2 3; do
-  launcher_pod=$(oc get pods -n "${NS}" -l "kubevirt.io=virt-launcher" --no-headers 2>/dev/null \
-    | grep "${test_vm_name}" | awk '{print $1}' | head -1)
+  launcher_pod=$(oc get pods -n "${NS}" \
+    -l "vm.kubevirt.io/name=${test_vm_name}" \
+    --request-timeout="${OC_REQUEST_TIMEOUT}" \
+    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
   [ -n "${launcher_pod}" ] && break
+  echo "  Waiting for launcher pod (attempt ${lp_attempt}/3)..."
   sleep 5
 done
 if [ -z "${launcher_pod}" ]; then

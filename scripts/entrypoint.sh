@@ -185,8 +185,10 @@ PROGRESS_WATCHER_PID=""
 # Cleanup Windows golden image resources.
 # Only clean up what the current run created.
 # EULA gate: if this run didn't create the namespace, don't touch it.
-# Label gate: if the namespace isn't tool-labeled, it belongs to the user (BYOI).
+# Ownership: whole-namespace delete only when setup recorded CREATED_GOLDEN_NAMESPACE=true;
+# otherwise selective labeled cleanup (never wipe a pre-existing tool-labeled image ns).
 WINDOWS_CLEANUP_DONE=false
+CREATED_GOLDEN_NAMESPACE=""
 cleanup_windows_resources() {
     if [ "${WINDOWS_CLEANUP_DONE}" == "true" ]; then
         return
@@ -195,7 +197,16 @@ cleanup_windows_resources() {
         return
     fi
     WINDOWS_CLEANUP_DONE=true
-    cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}"
+    if [ -z "${CREATED_GOLDEN_NAMESPACE}" ] && [ -f "${RESULTS_DIR}/.windows_setup_state" ]; then
+        # shellcheck disable=SC1090
+        . "${RESULTS_DIR}/.windows_setup_state"
+    fi
+    if [ "${CREATED_GOLDEN_NAMESPACE}" == "true" ]; then
+        cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}"
+    else
+        echo "Windows namespace was not created by this run — selective labeled cleanup only."
+        cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}" selective
+    fi
 }
 
 # Function to cleanup progress watcher and forward signals
@@ -436,11 +447,15 @@ if [ -f "${WINDOWS_SETUP_SCRIPT}" ]; then
   export ACCEPT_WINDOWS_EULA
   WINDOWS_SETUP_EXIT=0
   bash "${WINDOWS_SETUP_SCRIPT}" || WINDOWS_SETUP_EXIT=$?
+  if [ -f "${RESULTS_DIR}/.windows_setup_state" ]; then
+    # shellcheck disable=SC1090
+    . "${RESULTS_DIR}/.windows_setup_state"
+  fi
   case ${WINDOWS_SETUP_EXIT} in
     0)
       ;;
     "${EXIT_WINDOWS_SKIP}")
-      echo "WARNING: Windows golden image setup skipped (missing prerequisite). Windows tests will be skipped."
+      echo "WARNING: Windows golden image setup skipped (missing prerequisite or incomplete BYOI). Windows tests will be skipped."
       echo "All other test suites will continue normally."
       unset ACCEPT_WINDOWS_EULA
       ;;
