@@ -159,7 +159,9 @@ $ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e TEST_S
 
 **Backward compatibility:** legacy flat values still work and keep today’s meaning:
 * `compute` / `network` / `storage` / `ssp` → `tier1/<same>` (Tier-1 only)
-* `tier2` → all Tier-2 SIGs
+* `tier2` → unrestricted Tier-2 **path** modules (`compute`/`storage`/`network`/`infrastructure`). Does **not** include Windows.
+
+Windows is opt-in only: pass `tier2/windows` and/or set `ACCEPT_WINDOWS_EULA=true` (EULA auto-adds `tier2/windows`).
 
 So `TEST_SUITES=storage` remains Tier-1 KubeVirt storage only. Use `tier1/storage,tier2/storage` for both repos.
 
@@ -298,12 +300,14 @@ oc get pipelinerun -n validation-os-images -w
 ```bash
 oc get datasource win2k22 -n validation-os-images -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
 ```
-4. Run the tool normally (no `ACCEPT_WINDOWS_EULA` needed):
+4. Select Windows explicitly (BYOI alone does not enable it). Either set `TEST_SUITES` to include `tier2/windows`, or set `ACCEPT_WINDOWS_EULA=true` (adds `tier2/windows` automatically):
 ```bash
-podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} ${OCP_VIRT_VALIDATION_IMAGE} generate | oc apply -f -
+podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
+    -e TEST_SUITES=compute,network,storage,ssp,tier2,tier2/windows \
+    ${OCP_VIRT_VALIDATION_IMAGE} generate | oc apply -f -
 ```
 
-The tool detects the existing DataSource and runs Windows tests automatically. After tests complete, **nothing is deleted** — your resources remain for future runs.
+The tool detects the Ready BYOI DataSource and runs Windows tests. After tests complete, **nothing is deleted** — your resources remain for future runs.
 
 The manifest also includes a commented-out alternative (Method 2) for users who already have a prepared Windows image and want to import via HTTP, registry, or upload.
 
@@ -352,7 +356,7 @@ $ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
 3. The pipeline downloads the ISO and installs Windows Server 2022 with OpenSSH, QEMU guest agent, and firewall disabled
 4. A DataSource (`win2k22`) is created backed by the output PVC
 5. A temporary VM (`win-ssh-verify-*`) boots from the golden image to verify SSH (port 22) is reachable. If verification fails the entire checkup aborts — check `C:\post-update.log` inside the golden image for diagnosis.
-6. When `tier2/windows` is selected (or legacy `tier2`), Windows conformance tests run if a golden image is available; otherwise `@pytest.mark.windows` tests are excluded
+6. When `tier2/windows` is selected (explicitly or via `ACCEPT_WINDOWS_EULA=true`), Windows conformance tests run if a golden image is available; otherwise `@pytest.mark.windows` tests are excluded. Legacy `tier2` alone does not select Windows.
 7. After tests complete, the entire `validation-os-images` namespace is deleted
 
 **Note:** The initial Windows image creation takes approximately 1-2 hours (up to 3 hours on slow networks).

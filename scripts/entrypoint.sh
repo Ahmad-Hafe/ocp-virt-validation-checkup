@@ -553,17 +553,23 @@ cleanup_windows_resources
 # Summarize
 # =========
 # pipefail so tee cannot mask a failing junit_parser (see 04301066 on main).
+# Capture parser output first so SUMMARY_COMPLETE flips as soon as the
+# ConfigMap is published, before tee/tar (narrows late-SIGTERM race).
 set -o pipefail
 PARSER_EXIT=0
-junit_parser --results-dir=${RESULTS_DIR}  --start-timestamp=${START_TIMESTAMP} --completion-timestamp=${COMPLETION_TIMESTAMP} | tee ${RESULTS_DIR}/summary-log.txt || PARSER_EXIT=$?
+SUMMARY_TMP="${RESULTS_DIR}/summary-log.txt.tmp"
+junit_parser --results-dir=${RESULTS_DIR} --start-timestamp=${START_TIMESTAMP} --completion-timestamp=${COMPLETION_TIMESTAMP} > "${SUMMARY_TMP}" || PARSER_EXIT=$?
 
 if [ ${PARSER_EXIT} -eq 0 ]; then
   SUMMARY_COMPLETE=true
 fi
 
+set +e
+cat "${SUMMARY_TMP}" | tee "${RESULTS_DIR}/summary-log.txt"
+rm -f "${SUMMARY_TMP}"
+
 # Archive after publishing results. Never fail the Job on archival errors once
 # the ConfigMap exists — that is what e2e waits on via Job Complete.
-set +e
 tar -czf /tmp/test-results-${TIMESTAMP}.tar.gz -C ${RESULTS_DIR} --exclude='.dry-run' .
 tar_rc=$?
 if [ ${tar_rc} -eq 0 ]; then

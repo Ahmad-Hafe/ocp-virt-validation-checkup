@@ -79,7 +79,7 @@ func TestNonSplitRunIgnoresMissingPhaseMarkers(t *testing.T) {
 	}
 }
 
-func TestPhaseSetupFailureMaskedByOtherPhaseFailures(t *testing.T) {
+func TestSplitPhaseKeepsWindowsFailuresWithoutSetupFailure(t *testing.T) {
 	dir := t.TempDir()
 	tier2Dir := path.Join(dir, "tier2")
 	if err := os.Mkdir(tier2Dir, 0755); err != nil {
@@ -123,11 +123,44 @@ func TestPhaseSetupFailureMaskedByOtherPhaseFailures(t *testing.T) {
 	if !ok {
 		t.Fatal("expected tier2 suite")
 	}
-	if !suite.SetupFailure {
-		t.Fatal("expected SetupFailure when path phase exited without JUnit")
+	if suite.SetupFailure {
+		t.Fatal("merged suite with Windows failures must not be SetupFailure (ConfigMap would drop them)")
 	}
 	if suite.Failures != 1 {
 		t.Fatalf("expected merged Windows failure to remain visible, got failures=%d", suite.Failures)
+	}
+}
+
+func TestSplitPhaseEmptySetupFailureStillMarked(t *testing.T) {
+	dir := t.TempDir()
+	tier2Dir := path.Join(dir, "tier2")
+	if err := os.Mkdir(tier2Dir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	empty := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="0" failures="0" errors="0" skipped="0">
+  <testsuite name="pytest" tests="0" failures="0" errors="0" skipped="0"/>
+</testsuites>`
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(path.Join(tier2Dir, name), []byte(content), 0644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	write(junitFileName, empty)
+	write(".exit_code", "1\n")
+	write(".exit_code_phase1", "1\n")
+	write(".exit_code_windows", "1\n")
+	// No per-phase JUnit → both phases are setup failures; merged has 0 tests.
+
+	result, err := NewResultMap(dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	suite := result["tier2"]
+	if !suite.SetupFailure {
+		t.Fatal("expected SetupFailure when split phases produced no tests")
 	}
 }
 
