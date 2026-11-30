@@ -194,6 +194,10 @@ cleanup_windows_resources() {
     cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}"
 }
 
+# Set once summarization has produced a ConfigMap so a late SIGTERM during
+# archival cannot flip a successful run into Job BackoffLimitExceeded.
+SUMMARY_COMPLETE=false
+
 # Function to cleanup progress watcher and forward signals
 cleanup_and_forward_signal() {
     echo "Entrypoint received termination signal, cleaning up..."
@@ -217,7 +221,12 @@ cleanup_and_forward_signal() {
     fi
 
     cleanup_windows_resources
-    
+
+    # Results were already published — do not fail the Job on a late signal.
+    if [ "${SUMMARY_COMPLETE}" = "true" ]; then
+        echo "Summary already published; exiting successfully despite signal."
+        exit 0
+    fi
     exit 1
 }
 
@@ -543,12 +552,26 @@ cleanup_windows_resources
 # =========
 # Summarize
 # =========
+# pipefail so tee cannot mask a failing junit_parser (see 04301066 on main).
+set -o pipefail
 PARSER_EXIT=0
 junit_parser --results-dir=${RESULTS_DIR}  --start-timestamp=${START_TIMESTAMP} --completion-timestamp=${COMPLETION_TIMESTAMP} | tee ${RESULTS_DIR}/summary-log.txt || PARSER_EXIT=$?
 
-# Archive test results into tar.gz (exclude .dry-run directory as a defensive measure)
+if [ ${PARSER_EXIT} -eq 0 ]; then
+  SUMMARY_COMPLETE=true
+fi
+
+# Archive after publishing results. Never fail the Job on archival errors once
+# the ConfigMap exists — that is what e2e waits on via Job Complete.
+set +e
 tar -czf /tmp/test-results-${TIMESTAMP}.tar.gz -C ${RESULTS_DIR} --exclude='.dry-run' .
-mv /tmp/test-results-${TIMESTAMP}.tar.gz ${RESULTS_DIR}/test-results-${TIMESTAMP}.tar.gz
+tar_rc=$?
+if [ ${tar_rc} -eq 0 ]; then
+  mv /tmp/test-results-${TIMESTAMP}.tar.gz ${RESULTS_DIR}/test-results-${TIMESTAMP}.tar.gz
+else
+  echo "WARNING: failed to archive results (tar exit ${tar_rc}); ConfigMap results are still available."
+fi
+set -e
 
 if [ ${PARSER_EXIT} -ne 0 ]; then
   echo "Self Validation test run finished with errors (setup failure detected, no ConfigMap created)."
@@ -556,3 +579,4 @@ if [ ${PARSER_EXIT} -ne 0 ]; then
 fi
 
 echo "Self Validation test run is done."
+exit 0

@@ -32,10 +32,22 @@ echo "=== Waiting for job to complete (timeout: ${OCP_VIRT_VALIDATION_TIMEOUT}) 
 if ! oc wait --for=condition=complete --timeout="${OCP_VIRT_VALIDATION_TIMEOUT}" job -n ocp-virt-validation -l app=ocp-virt-validation; then
   echo "Error: Job did not complete within ${OCP_VIRT_VALIDATION_TIMEOUT}"
   echo "Job status:"
-  oc get job -n ocp-virt-validation -l app=ocp-virt-validation
+  oc get job -n ocp-virt-validation -l app=ocp-virt-validation -o wide
+  echo ""
+  echo "Job describe:"
+  oc describe job -n ocp-virt-validation -l app=ocp-virt-validation || true
+  echo ""
+  echo "Pods:"
+  oc get pods -n ocp-virt-validation -o wide || true
+  echo ""
+  echo "Pod describe:"
+  oc describe pods -n ocp-virt-validation -l app=ocp-virt-validation || true
   echo ""
   echo "Pod logs:"
-  oc logs -n ocp-virt-validation -l app=ocp-virt-validation --tail=50
+  oc logs -n ocp-virt-validation -l app=ocp-virt-validation --all-containers --tail=200 || true
+  echo ""
+  echo "ConfigMaps:"
+  oc get configmap -n ocp-virt-validation || true
   exit 1
 fi
 

@@ -144,10 +144,12 @@ resolve_test_suites() {
         _append_unique RESOLVED_TIER1_SUITES "${token}"
         ;;
       tier2)
-        # Legacy blob: all Tier-2 SIGs + unrestricted OVT module paths (same as today).
+        # Legacy blob: unrestricted OVT module paths (same coverage as pre-filter
+        # `tier2`). Path SIGs only — Windows stays opt-in via tier2/windows or
+        # ACCEPT_WINDOWS_EULA=true, matching prior marker behavior.
         TIER2_ALL_MODULES="true"
         local sig
-        for sig in ${TIER2_SIGS}; do
+        for sig in ${TIER2_PATH_SIGS}; do
           _append_unique RESOLVED_TIER2_SUITES "${sig}"
         done
         ;;
