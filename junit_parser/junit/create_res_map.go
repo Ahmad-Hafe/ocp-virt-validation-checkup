@@ -61,10 +61,12 @@ func NewResultMap(dir string) (map[string]TestSuite, error) {
 				return
 			}
 
-			// Split Tier-2 path+Windows runs record per-phase exits/JUnit. Mark
-			// SetupFailure only when a phase failed without tests AND the merged
-			// suite has no executed/failed cases — otherwise real Windows (or
-			// path) failures would be dropped from the ConfigMap by result.New.
+			// Split Tier-2 path+Windows runs record per-phase exits/JUnit.
+			// The runner injects a synthetic Windows failure when that phase dies
+			// without JUnit details, so path results stay visible in ConfigMap.
+			// Mark SetupFailure only when a phase failed without tests AND the
+			// merged suite still has no cases — otherwise result.New would drop
+			// real path/Windows failures from the summary.
 			if hasSplitPhaseArtifacts(sigDir) {
 				phaseSetup := phaseSetupFailure(readExitCode(path.Join(sigDir, ".exit_code_phase1")), path.Join(sigDir, "junit.phase1.xml")) ||
 					phaseSetupFailure(readExitCode(path.Join(sigDir, ".exit_code_windows")), path.Join(sigDir, "junit.windows.xml"))

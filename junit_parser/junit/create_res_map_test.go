@@ -164,6 +164,66 @@ func TestSplitPhaseEmptySetupFailureStillMarked(t *testing.T) {
 	}
 }
 
+func TestSplitPhaseWindowsSetupFailureKeepsPathResultsViaSyntheticFailure(t *testing.T) {
+	dir := t.TempDir()
+	tier2Dir := path.Join(dir, "tier2")
+	if err := os.Mkdir(tier2Dir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	// Runner injects a synthetic Windows setup failure into the merged report
+	// when the Windows phase dies without JUnit failures. Path cases remain.
+	merged := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1" errors="0" skipped="0">
+  <testsuite name="pytest" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="tests.storage.test_a" name="test_path_ok"/>
+  </testsuite>
+  <testsuite name="pytest-windows" tests="1" failures="1" errors="0" skipped="0">
+    <testcase classname="tier2.windows.setup" name="windows_phase_setup">
+      <failure message="Windows phase failed without producing test failure details">Windows phase failed (exit 1)</failure>
+    </testcase>
+  </testsuite>
+</testsuites>`
+	phase1 := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="pytest" tests="1" failures="0" errors="0" skipped="0">
+  <testcase classname="tests.storage.test_a" name="test_path_ok"/>
+</testsuite>`
+	windows := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="pytest-windows" tests="1" failures="1" errors="0" skipped="0">
+  <testcase classname="tier2.windows.setup" name="windows_phase_setup">
+    <failure message="Windows phase failed without producing test failure details">Windows phase failed (exit 1)</failure>
+  </testcase>
+</testsuite>`
+
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(path.Join(tier2Dir, name), []byte(content), 0644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	write(junitFileName, merged)
+	write("junit.phase1.xml", phase1)
+	write("junit.windows.xml", windows)
+	write(".exit_code", "1\n")
+	write(".exit_code_phase1", "0\n")
+	write(".exit_code_windows", "1\n")
+
+	result, err := NewResultMap(dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	suite := result["tier2"]
+	if suite.SetupFailure {
+		t.Fatal("synthetic Windows setup failure must not mark SetupFailure (would drop path results)")
+	}
+	if suite.Failures != 1 {
+		t.Fatalf("expected synthetic Windows failure visible, got failures=%d", suite.Failures)
+	}
+	if suite.Tests != 2 {
+		t.Fatalf("expected path + synthetic Windows cases retained, got tests=%d", suite.Tests)
+	}
+}
+
 func TestPhaseSetupFailureAbsentWhenPhasesReportTestFailures(t *testing.T) {
 	dir := t.TempDir()
 	tier2Dir := path.Join(dir, "tier2")

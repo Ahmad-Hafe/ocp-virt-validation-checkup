@@ -424,6 +424,82 @@ print(f'Merged JUnit XML into {output}')
 " "${primary}" "${secondary}" "${output}"
 }
 
+# Missing exit files are failures. Prefer an explicit nonzero over a silent green.
+read_exit_code_file() {
+  local file="$1"
+  local default="${2:-1}"
+  if [ -f "${file}" ]; then
+    cat "${file}"
+  else
+    echo "${default}"
+  fi
+}
+
+# When the Windows phase fails without test failures in XML (crash, missing
+# JUnit, infra error), write a synthetic failure into junit.windows.xml so the
+# later merge keeps path results visible while ConfigMap is not silently healthy.
+ensure_windows_phase_failure_junit() {
+  local win_exit="$1"
+  if [ "${win_exit}" == "0" ]; then
+    return 0
+  fi
+
+  .venv/bin/python -c "
+import sys
+import xml.etree.ElementTree as ET
+
+win_junit, win_exit, reason = sys.argv[1:4]
+win_exit = int(win_exit)
+
+def has_reported_failures(path):
+    try:
+        root = ET.parse(path).getroot()
+    except Exception:
+        return False
+    suites = [root] if root.tag == 'testsuite' else list(root.findall('testsuite'))
+    for suite in suites:
+        if int(suite.get('failures') or 0) > 0 or int(suite.get('errors') or 0) > 0:
+            return True
+        for case in suite.findall('testcase'):
+            if case.find('failure') is not None or case.find('error') is not None:
+                return True
+    return False
+
+if has_reported_failures(win_junit):
+    sys.exit(0)
+
+testsuites = ET.Element('testsuites', name='pytest tests', tests='1', failures='1', errors='0', skipped='0')
+suite = ET.SubElement(
+    testsuites,
+    'testsuite',
+    name='pytest-windows',
+    tests='1',
+    failures='1',
+    errors='0',
+    skipped='0',
+)
+case = ET.SubElement(
+    suite,
+    'testcase',
+    classname='tier2.windows.setup',
+    name='windows_phase_setup',
+)
+failure = ET.SubElement(case, 'failure', message=reason)
+failure.text = f'{reason} (exit {win_exit})'
+ET.ElementTree(testsuites).write(win_junit, xml_declaration=True, encoding='unicode')
+print(f'Recorded synthetic Windows setup failure in {win_junit}')
+" "${ARTIFACTS}/junit.windows.xml" "${win_exit}" \
+  "Windows phase failed without producing test failure details"
+}
+
+merge_windows_junit_into_primary() {
+  if [ -f "${ARTIFACTS}/junit.windows.xml" ] && [ -f "${ARTIFACTS}/junit.results.xml" ]; then
+    merge_junit_files "${ARTIFACTS}/junit.results.xml" "${ARTIFACTS}/junit.windows.xml" "${ARTIFACTS}/junit.results.xml"
+  elif [ -f "${ARTIFACTS}/junit.windows.xml" ]; then
+    cp "${ARTIFACTS}/junit.windows.xml" "${ARTIFACTS}/junit.results.xml"
+  fi
+}
+
 # TODO: Remove --skip-artifactory-check before GA once openshift-virtualization-tests
 # removes the unconditional artifactory dependency from session-scoped fixtures.
 
@@ -467,16 +543,18 @@ if [ "${DRY_RUN}" == "true" ]; then
   # Handle pytest exit code 5 (no tests collected due to -k/-m/path filter deselection).
   # Only treat as success when a selective filter was explicitly set;
   # without filters, exit 5 indicates a genuine collection failure (broken markers, etc.).
-  TIER2_EXIT=$(cat "${ARTIFACTS}/.exit_code" 2>/dev/null || echo "0")
+  TIER2_EXIT=$(read_exit_code_file "${ARTIFACTS}/.exit_code" 1)
   if [ "${TIER2_EXIT}" == "5" ] && [ "${TIER2_SELECTIVE_FILTER}" == "true" ]; then
     echo "No tier2 tests matched the filter (pytest exit code 5). Treating as success with 0 tests run."
     echo "0" > "${ARTIFACTS}/.exit_code"
+    TIER2_EXIT=0
   fi
 
   # Generate JUnit XML from collected test IDs, accounting for TEST_SKIPS
   # Overwrite .exit_code after successful JUnit generation so junit_parser
   # does not flag the suite as a setup failure when pytest --collect-only
-  # exits non-zero (e.g. import warnings in CI or no tests collected).
+  # exits non-zero (e.g. import warnings in CI). Keep exit 5 without a
+  # selective filter so empty hierarchical selections stay red.
   .venv/bin/python -c "
 import re, subprocess, sys, socket
 from xml.etree.ElementTree import Element, SubElement, ElementTree
@@ -543,13 +621,17 @@ print(f'Generated JUnit XML with {total_tests} test(s) ({len(test_ids)} collecte
 " "${ARTIFACTS}/tier2-log.txt" "${ARTIFACTS}/junit.results.xml" "${TEST_SKIPS:-}" "${TEST_FOCUS:-}"
 
   if [ -f "${ARTIFACTS}/junit.results.xml" ]; then
-    echo 0 > "${ARTIFACTS}/.exit_code"
+    TIER2_EXIT=$(read_exit_code_file "${ARTIFACTS}/.exit_code" 1)
+    # Keep genuine empty-collection failures (exit 5, no selective filter).
+    if [ "${TIER2_EXIT}" != "5" ]; then
+      echo 0 > "${ARTIFACTS}/.exit_code"
+    fi
   fi
 
   # Second phase: cross-module Windows collect for mixed path+Windows selections.
   # Run even if phase 1 failed so Windows coverage still appears in the report.
   if [ "${TIER2_SPLIT_WINDOWS}" == "true" ]; then
-    PHASE1_EXIT=$(cat "${ARTIFACTS}/.exit_code" 2>/dev/null || echo "1")
+    PHASE1_EXIT=$(read_exit_code_file "${ARTIFACTS}/.exit_code" 1)
     echo "${PHASE1_EXIT}" > "${ARTIFACTS}/.exit_code_phase1"
     rm -f "${ARTIFACTS}/junit.phase1.xml" "${ARTIFACTS}/junit.windows.xml" "${ARTIFACTS}/.exit_code_windows"
     if [ -f "${ARTIFACTS}/junit.results.xml" ]; then
@@ -574,7 +656,10 @@ print(f'Generated JUnit XML with {total_tests} test(s) ({len(test_ids)} collecte
     TEST_PID=$!
     wait_for_pytest_pipeline "${TEST_PID}" "${ARTIFACTS}/.exit_code_windows"
     cat "${ARTIFACTS}/tier2-windows-log.txt" >> "${ARTIFACTS}/tier2-log.txt"
-    WIN_EXIT=$(cat "${ARTIFACTS}/.exit_code_windows" 2>/dev/null || echo "0")
+    if [ ! -f "${ARTIFACTS}/.exit_code_windows" ]; then
+      echo 1 > "${ARTIFACTS}/.exit_code_windows"
+    fi
+    WIN_EXIT=$(read_exit_code_file "${ARTIFACTS}/.exit_code_windows" 1)
     # Exit 5 (no tests collected) is success only with an explicit focus/skip filter.
     # Persist the normalized status so NewResultMap sees the same accepted code.
     if [ "${WIN_EXIT}" == "5" ] && [ "${TIER2_SELECTIVE_FILTER}" == "true" ]; then
@@ -608,12 +693,10 @@ for tid in test_ids:
 ElementTree(testsuites).write(junit_path, xml_declaration=True, encoding='unicode')
 print(f'Generated Windows dry-run JUnit with {len(test_ids)} test(s)')
 " "${ARTIFACTS}/tier2-windows-log.txt" "${ARTIFACTS}/junit.windows.xml"
-      if [ -f "${ARTIFACTS}/junit.results.xml" ] && [ -f "${ARTIFACTS}/junit.windows.xml" ]; then
-        merge_junit_files "${ARTIFACTS}/junit.results.xml" "${ARTIFACTS}/junit.windows.xml" "${ARTIFACTS}/junit.results.xml"
-      elif [ -f "${ARTIFACTS}/junit.windows.xml" ]; then
-        cp "${ARTIFACTS}/junit.windows.xml" "${ARTIFACTS}/junit.results.xml"
-      fi
+    else
+      ensure_windows_phase_failure_junit "${WIN_EXIT}"
     fi
+    merge_windows_junit_into_primary
     if [ "${PHASE1_EXIT}" != "0" ]; then
       echo "${PHASE1_EXIT}" > "${ARTIFACTS}/.exit_code"
     elif [ "${WIN_EXIT}" != "0" ]; then
@@ -652,7 +735,7 @@ else
   # Handle pytest exit code 5 (no tests collected due to -k/-m/path filter deselection).
   # Only treat as success when a selective filter was explicitly set;
   # without filters, exit 5 indicates a genuine collection failure (broken markers, etc.).
-  TIER2_EXIT=$(cat "${ARTIFACTS}/.exit_code" 2>/dev/null || echo "0")
+  TIER2_EXIT=$(read_exit_code_file "${ARTIFACTS}/.exit_code" 1)
   if [ "${TIER2_EXIT}" == "5" ] && [ "${TIER2_SELECTIVE_FILTER}" == "true" ]; then
     echo "No tier2 tests matched the filter (pytest exit code 5). Treating as success with 0 tests run."
     echo "0" > "${ARTIFACTS}/.exit_code"
@@ -735,7 +818,7 @@ if matched:
   # Always run after phase 1 (including ordinary test failures) so Windows
   # coverage is not lost; combine statuses and merge available JUnit files.
   if [ "${TIER2_SPLIT_WINDOWS}" == "true" ]; then
-    PHASE1_EXIT=$(cat "${ARTIFACTS}/.exit_code" 2>/dev/null || echo "1")
+    PHASE1_EXIT=$(read_exit_code_file "${ARTIFACTS}/.exit_code" 1)
     echo "${PHASE1_EXIT}" > "${ARTIFACTS}/.exit_code_phase1"
     # Drop stale per-phase artifacts so retries cannot merge a previous run's XML.
     rm -f "${ARTIFACTS}/junit.phase1.xml" "${ARTIFACTS}/junit.windows.xml" "${ARTIFACTS}/.exit_code_windows"
@@ -764,19 +847,19 @@ if matched:
     TEST_PID=$!
     echo "Tier2 Windows phase started with PID: ${TEST_PID}"
     wait_for_pytest_pipeline "${TEST_PID}" "${ARTIFACTS}/.exit_code_windows"
-    WIN_EXIT=$(cat "${ARTIFACTS}/.exit_code_windows" 2>/dev/null || echo "0")
+    if [ ! -f "${ARTIFACTS}/.exit_code_windows" ]; then
+      echo 1 > "${ARTIFACTS}/.exit_code_windows"
+    fi
+    WIN_EXIT=$(read_exit_code_file "${ARTIFACTS}/.exit_code_windows" 1)
     if [ "${WIN_EXIT}" == "5" ] && [ "${TIER2_SELECTIVE_FILTER}" == "true" ]; then
       echo "No Windows tests matched the filter (pytest exit code 5). Treating Windows phase as success."
       WIN_EXIT=0
       echo 0 > "${ARTIFACTS}/.exit_code_windows"
     fi
-    # Merge only XML produced by this invocation (file was removed before the phase).
-    # Merge even on failure so real Windows failures appear in the primary report.
-    if [ -f "${ARTIFACTS}/junit.windows.xml" ] && [ -f "${ARTIFACTS}/junit.results.xml" ]; then
-      merge_junit_files "${ARTIFACTS}/junit.results.xml" "${ARTIFACTS}/junit.windows.xml" "${ARTIFACTS}/junit.results.xml"
-    elif [ -f "${ARTIFACTS}/junit.windows.xml" ]; then
-      cp "${ARTIFACTS}/junit.windows.xml" "${ARTIFACTS}/junit.results.xml"
-    fi
+    # If Windows died without failure details, inject a synthetic failure first.
+    # Then merge so path results stay visible and ConfigMap is not silently healthy.
+    ensure_windows_phase_failure_junit "${WIN_EXIT}"
+    merge_windows_junit_into_primary
     if [ "${PHASE1_EXIT}" != "0" ]; then
       echo "${PHASE1_EXIT}" > "${ARTIFACTS}/.exit_code"
     elif [ "${WIN_EXIT}" != "0" ]; then
