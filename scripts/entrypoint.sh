@@ -198,6 +198,25 @@ cleanup_windows_resources() {
 # archival cannot flip a successful run into Job BackoffLimitExceeded.
 SUMMARY_COMPLETE=false
 
+# True while junit_parser is running. ConfigMap may already exist before
+# SUMMARY_COMPLETE flips — close that race by also checking the ConfigMap.
+SUMMARY_IN_PROGRESS=false
+
+results_already_published() {
+    if [ "${SUMMARY_COMPLETE}" = "true" ]; then
+        return 0
+    fi
+    local cm_ns="${POD_NAMESPACE:-ocp-virt-validation}"
+    local cm_name="ocp-virt-validation-${TIMESTAMP:-}"
+    if [ -z "${TIMESTAMP:-}" ]; then
+        return 1
+    fi
+    if oc get configmap "${cm_name}" -n "${cm_ns}" >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
 # Function to cleanup progress watcher and forward signals
 cleanup_and_forward_signal() {
     echo "Entrypoint received termination signal, cleaning up..."
@@ -223,9 +242,19 @@ cleanup_and_forward_signal() {
     cleanup_windows_resources
 
     # Results were already published — do not fail the Job on a late signal.
-    if [ "${SUMMARY_COMPLETE}" = "true" ]; then
+    # Cover the window where junit_parser created the ConfigMap but has not
+    # returned yet (SUMMARY_COMPLETE still false).
+    if results_already_published; then
         echo "Summary already published; exiting successfully despite signal."
         exit 0
+    fi
+    if [ "${SUMMARY_IN_PROGRESS}" = "true" ]; then
+        echo "Summary was in progress when signal arrived; checking for ConfigMap once more..."
+        sleep 2
+        if results_already_published; then
+            echo "Summary ConfigMap found after signal; exiting successfully."
+            exit 0
+        fi
     fi
     exit 1
 }
@@ -558,7 +587,9 @@ cleanup_windows_resources
 set -o pipefail
 PARSER_EXIT=0
 SUMMARY_TMP="${RESULTS_DIR}/summary-log.txt.tmp"
+SUMMARY_IN_PROGRESS=true
 junit_parser --results-dir=${RESULTS_DIR} --start-timestamp=${START_TIMESTAMP} --completion-timestamp=${COMPLETION_TIMESTAMP} > "${SUMMARY_TMP}" || PARSER_EXIT=$?
+SUMMARY_IN_PROGRESS=false
 
 if [ ${PARSER_EXIT} -eq 0 ]; then
   SUMMARY_COMPLETE=true
@@ -580,6 +611,11 @@ fi
 set -e
 
 if [ ${PARSER_EXIT} -ne 0 ]; then
+  # Parser failed, but a late signal may still have left a usable ConfigMap.
+  if results_already_published; then
+    echo "WARNING: junit_parser exited ${PARSER_EXIT}, but ConfigMap already exists; treating run as successful."
+    exit 0
+  fi
   echo "Self Validation test run finished with errors (setup failure detected, no ConfigMap created)."
   exit 1
 fi
