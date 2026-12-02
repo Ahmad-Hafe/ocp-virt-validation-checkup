@@ -75,7 +75,8 @@ flowchart LR
   D --> F[Tier2 pytest]
   E --> F
   F --> G{Windows will run?}
-  G -->|yes| H[Golden image + cross-module Windows]
+  G -->|yes + path SIGs| H[Split: path phase then cross-module Windows]
+  G -->|yes windows-only / unrestricted| H2[Single phase with Windows]
   G -->|no| I[Path filter + exclude Windows]
 ```
 
@@ -88,11 +89,11 @@ The UI **Accept Windows EULA** control sets `ACCEPT_WINDOWS_EULA=true`:
 - Always adds `tier2/windows`
 - Triggers golden-image setup when Windows is selected
 - Windows-only without a golden image **fails** (no green empty run)
-- When Windows runs together with path SIGs, path filters are cleared so Windows tests outside those modules are not dropped
+- When Windows runs together with path SIGs, Tier-2 splits into two phases: path-scoped non-Windows, then cross-module Windows (merged JUnit), so Windows tests outside those modules are not dropped
 
 | Input | Behavior |
 |-------|----------|
-| default suites + EULA | Windows included via legacy `tier2` |
+| default suites + EULA | EULA adds `tier2/windows` (legacy `tier2` alone does not) |
 | `tier2/windows` + EULA | Windows setup + Windows tests |
 | `tier2/storage` + EULA | Resolves to `storage,windows` |
 | `tier1/storage` + EULA | Adds `tier2/windows` |
@@ -106,7 +107,7 @@ The UI **Accept Windows EULA** control sets `ACCEPT_WINDOWS_EULA=true`:
 | Legacy value | Resolves to |
 |--------------|-------------|
 | `compute` / `network` / `storage` / `ssp` | `tier1/<same>` |
-| `tier2` | all Tier2 SIGs (unrestricted OVT modules) |
+| `tier2` | unrestricted Tier-2 path modules (`compute`/`storage`/`network`/`infrastructure`); does **not** include Windows |
 | default `compute,network,storage,ssp,tier2` | same coverage as today |
 
 `storage` stays Tier-1 only. Full storage coverage: `tier1/storage,tier2/storage`.
@@ -118,7 +119,7 @@ The UI **Accept Windows EULA** control sets `ACCEPT_WINDOWS_EULA=true`:
 | Risk | Mitigation |
 |------|------------|
 | Flat suite names in existing jobs | Keep aliases; warn on bare names when Tier2 was not also selected |
-| Windows + path SIGs under-collect | Clear path filters when Windows will run |
+| Windows + path SIGs under-collect | Split phases: path-scoped non-Windows, then cross-module Windows; merge JUnit |
 | Windows-only with no image | Hard fail with a clear message |
 | Malformed lists (`tier1/compute,`) | Reject leading / trailing / duplicate commas |
 | OVT module layout drifts | One path map in `scripts/test-suites.sh` |
