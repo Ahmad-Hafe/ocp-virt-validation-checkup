@@ -1,8 +1,11 @@
 #!/bin/bash
 # Shared TEST_SUITES parsing for generate.sh, entrypoint.sh, and test-tier2.sh.
 #
-# New syntax:  tier1/<sig>,tier2/<sig>
-# Legacy:      compute,network,storage,ssp,tier2  (kept as aliases)
+# Domain aliases (partner-facing):
+#   storage|compute|network  → tier1/<sig> + tier2/<sig>
+#   ssp                      → tier1/ssp
+# Explicit:
+#   tier1/<sig>, tier2/<sig>, tier2 (path modules only; no Windows)
 #
 # After resolve_test_suites "$TEST_SUITES":
 #   RESOLVED_TIER1_SUITES     - comma-separated: compute,network,storage,ssp
@@ -109,7 +112,7 @@ validate_test_suites() {
 }
 
 # Resolve TEST_SUITES into RESOLVED_TIER1_SUITES / RESOLVED_TIER2_SUITES / PROGRESS_SUITES.
-# Emits non-fatal warnings for bare legacy aliases when Tier-2 was not also requested.
+# Domain aliases (compute/network/storage) expand to Tier-1 + Tier-2 for that SIG (SIG-first).
 resolve_test_suites() {
   local input="$1"
   RESOLVED_TIER1_SUITES=""
@@ -120,28 +123,19 @@ resolve_test_suites() {
   validate_test_suites "${input}" || return 1
 
   local token
-  local input_requests_tier2="false"
   IFS=',' read -ra _tokens <<< "${input}"
-  for token in "${_tokens[@]}"; do
-    token="$(_trim "${token}")"
-    case "${token}" in
-      tier2|tier2/*)
-        input_requests_tier2="true"
-        ;;
-    esac
-  done
 
   for token in "${_tokens[@]}"; do
     token="$(_trim "${token}")"
     case "${token}" in
-      compute|network|storage|ssp)
-        # Warn only for subset runs where partners may think bare names include Tier-2.
-        # Skip noise when legacy `tier2` (or any tier2/*) is already in the same list,
-        # and skip ssp (no Tier-2 ssp equivalent).
-        if [[ "${input_requests_tier2}" != "true" && "${token}" != "ssp" ]]; then
-          echo "WARNING: '${token}' maps to tier1/${token} only. To include Tier-2 coverage use tier1/${token},tier2/${token}." >&2
-        fi
+      compute|network|storage)
+        # Partner-facing domain selection: full SIG self-validation (Tier-1 + Tier-2).
         _append_unique RESOLVED_TIER1_SUITES "${token}"
+        _append_unique RESOLVED_TIER2_SUITES "${token}"
+        ;;
+      ssp)
+        # No Tier-2 ssp equivalent today.
+        _append_unique RESOLVED_TIER1_SUITES "ssp"
         ;;
       tier2)
         # Legacy blob: unrestricted OVT module paths (same coverage as pre-filter

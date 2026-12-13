@@ -130,40 +130,27 @@ The default settings of the validation checkup can be modified before the execut
 
 #### Test Suites
 By default, the validation checkup will run all of the test suites.  
-Suites are selected with `TEST_SUITES` using **tier** + **SIG** granularity:
+Partners select suites by **domain** with `TEST_SUITES` (comma-separated):
 
-**Tier-1** (KubeVirt / SSP):
-* `tier1/compute` - conformance tests with `sig-compute` from [KubeVirt](https://github.com/kubevirt/kubevirt/tree/main/tests)
-* `tier1/network` - conformance tests with `sig-network` from KubeVirt
-* `tier1/storage` - conformance tests with `sig-storage` + `StorageCritical` from KubeVirt
-* `tier1/ssp` - tests from [ssp-operator](https://github.com/kubevirt/ssp-operator/tree/main/tests)
+**Domains** (full self-validation for that SIG — Tier-1 + Tier-2):
+* `storage` - KubeVirt `sig-storage` / `StorageCritical` + OVT `tests/storage/` (`conformance`)
+* `compute` - KubeVirt `sig-compute` + OVT `tests/virt/` (`conformance`)
+* `network` - KubeVirt `sig-network` + OVT `tests/network/` (`conformance`)
+* `ssp` - [ssp-operator](https://github.com/kubevirt/ssp-operator/tree/main/tests) (Tier-1 only; no Tier-2 ssp today)
 
-**Tier-2** ([openshift-virtualization-tests](https://github.com/RedHatQE/openshift-virtualization-tests), by module path):
-* `tier2/compute` - `tests/virt/` + `@pytest.mark.conformance`
-* `tier2/storage` - `tests/storage/` + `@pytest.mark.conformance`
-* `tier2/network` - `tests/network/` + `@pytest.mark.conformance`
-* `tier2/infrastructure` - `tests/infrastructure/` + `@pytest.mark.conformance`
-* `tier2/windows` - `@pytest.mark.conformance and windows` (requires a golden image)
+**Windows:** opt-in via `ACCEPT_WINDOWS_EULA=true` (adds `tier2/windows`) and/or an explicit `tier2/windows` selection. Requires a golden image (BYOI Ready DataSource + Succeeded DataVolume, or tool-managed setup).
 
 Examples:
 ```bash
-# Tier-1 storage only
-$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e TEST_SUITES=tier1/storage ${OCP_VIRT_VALIDATION_IMAGE} generate
+# Full storage self-validation
+$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e TEST_SUITES=storage ${OCP_VIRT_VALIDATION_IMAGE} generate
 
-# Storage across both repos
-$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e TEST_SUITES=tier1/storage,tier2/storage ${OCP_VIRT_VALIDATION_IMAGE} generate
-
-# Windows only
-$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e TEST_SUITES=tier2/windows ${OCP_VIRT_VALIDATION_IMAGE} generate
+# Storage + Windows (EULA)
+$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
+    -e TEST_SUITES=storage -e ACCEPT_WINDOWS_EULA=true ${OCP_VIRT_VALIDATION_IMAGE} generate
 ```
 
-**Backward compatibility:** legacy flat values still work and keep today’s meaning:
-* `compute` / `network` / `storage` / `ssp` → `tier1/<same>` (Tier-1 only)
-* `tier2` → unrestricted Tier-2 **path** modules (`compute`/`storage`/`network`/`infrastructure`). Does **not** include Windows.
-
-Windows is opt-in only: pass `tier2/windows` and/or set `ACCEPT_WINDOWS_EULA=true` (EULA auto-adds `tier2/windows`).
-
-So `TEST_SUITES=storage` remains Tier-1 KubeVirt storage only. Use `tier1/storage,tier2/storage` for both repos.
+Advanced / explicit filters are also supported: `tier1/<sig>`, `tier2/<sig>`, and legacy `tier2` (all Tier-2 path modules; does **not** include Windows by itself).
 
 **Note:** the value passed to `TEST_SUITES` should be comma-separated.
 
@@ -276,43 +263,53 @@ The validation checkup supports optional Windows VM testing. There are two optio
 
 **Note:** Both options below require **internet access** (connected cluster). For disconnected environments, provide your own pre-built Windows golden image (BYOI) with SSH and guest agent pre-installed. See [`disconnected/README.md`](disconnected/README.md) for details.
 
-#### Option 1: Customer-Managed (Apply Manifest)
+#### Option 1: Customer-Managed (BYOI or explicit pipeline)
 
-A ready-to-use manifest is provided that creates a Windows Server 2022 golden image from scratch using a Tekton pipeline. It includes namespace, RBAC, sysprep configuration, and a PipelineRun — single `oc apply`, full automation.
+**Safe default:** [`manifests/windows/golden-image.yaml`](manifests/windows/golden-image.yaml) only prepares the namespace, clone RBAC, and DataSource. Applying it does **not** accept the Microsoft EULA and does **not** start an ISO installation.
 
-**Prerequisites:**
-- **OpenShift Pipelines operator** must be installed
-- **cluster-admin** access (for privileged SCC assignment)
-- **Internet access** to download the Windows ISO and fetch the pipeline from Artifact Hub
-- **Sufficient storage** (~64GB recommended for the Windows image)
+The Windows test fixture requires both:
+- DataSource `win2k22` Ready in `validation-os-images`
+- DataVolume `win2k22` in phase `Succeeded`
 
-**Setup:**
+**1a — Bring your own image (recommended for customer-managed):**
 
-1. Apply the manifest:
+1. Apply the BYOI manifest and uncomment Method 2 (or otherwise create DV `win2k22`):
 ```bash
 oc apply -f manifests/windows/golden-image.yaml
 ```
-2. Wait for the pipeline to complete (~1-2 hours):
+2. Wait until DV is Succeeded and DataSource is Ready:
 ```bash
-oc get pipelinerun -n validation-os-images -w
+oc get dv win2k22 -n validation-os-images -o jsonpath='{.status.phase}{"\n"}'
+oc get datasource win2k22 -n validation-os-images -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}{"\n"}'
 ```
-3. Verify the DataSource is Ready:
+3. Run the tool normally (no `ACCEPT_WINDOWS_EULA` needed). Your resources are not deleted after tests.
+
+**1b — Install from ISO via Tekton (explicit EULA):**
+
+Use [`manifests/windows/golden-image-pipeline.yaml`](manifests/windows/golden-image-pipeline.yaml) only when you intentionally accept the Microsoft EULA.
+
+1. Apply the BYOI base manifest (namespace / RBAC / DataSource).
+2. Edit the pipeline manifest: set `acceptEula` to `"true"`.
+3. Grant temporary privileges, apply the pipeline manifest, wait for the MSI server and PipelineRun (see comments in that file).
+4. Annotate the PVC (`cdi.kubevirt.io/storage.populatedFor=win2k22`) and wait for DV Succeeded.
+5. Revoke privileges (do not leave privileged pipeline SA grants in place):
 ```bash
-oc get datasource win2k22 -n validation-os-images -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+./manifests/windows/revoke-pipeline-privileges.sh
 ```
-4. Select Windows explicitly (BYOI alone does not enable it). Either set `TEST_SUITES` to include `tier2/windows`, or set `ACCEPT_WINDOWS_EULA=true` (adds `tier2/windows` automatically):
+6. Verify SSH before treating the image as usable:
+```bash
+STORAGE_CLASS=<your-storage-class> ./manifests/windows/verify-golden-image-ssh.sh
+```
+7. Select Windows explicitly (BYOI alone does not enable it). Either set `TEST_SUITES` to include `tier2/windows`, or set `ACCEPT_WINDOWS_EULA=true` (adds `tier2/windows` automatically):
 ```bash
 podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
     -e TEST_SUITES=compute,network,storage,ssp,tier2,tier2/windows \
     ${OCP_VIRT_VALIDATION_IMAGE} generate | oc apply -f -
 ```
 
-The tool detects the Ready BYOI DataSource and runs Windows tests. After tests complete, **nothing is deleted** — your resources remain for future runs.
+The tool detects the Ready BYOI DataSource (+ Succeeded DataVolume) and runs Windows tests. After tests complete, **nothing is deleted** — your resources remain for future runs.
 
-The manifest also includes a commented-out alternative (Method 2) for users who already have a prepared Windows image and want to import via HTTP, registry, or upload.
-
-See [`manifests/windows/golden-image.yaml`](manifests/windows/golden-image.yaml) for full details and image requirements.
-
+See [`manifests/windows/golden-image.yaml`](manifests/windows/golden-image.yaml) and [`manifests/windows/golden-image-pipeline.yaml`](manifests/windows/golden-image-pipeline.yaml) for full details.
 #### Option 2: Automated (Tool Creates Everything)
 
 The tool downloads a Windows Server 2022 ISO, runs a Tekton pipeline to install it, and creates all resources. Everything is cleaned up after tests finish.

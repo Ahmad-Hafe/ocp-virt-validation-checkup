@@ -186,12 +186,28 @@ PROGRESS_WATCHER_PID=""
 # Cleanup Windows golden image resources.
 # Only clean up what the current run created.
 # EULA gate: if this run didn't create the namespace, don't touch it.
-# Label gate: if the namespace isn't tool-labeled, it belongs to the user (BYOI).
+# Ownership: whole-namespace delete only when setup recorded CREATED_GOLDEN_NAMESPACE=true;
+# otherwise selective labeled cleanup (never wipe a pre-existing tool-labeled image ns).
+WINDOWS_CLEANUP_DONE=false
+CREATED_GOLDEN_NAMESPACE=""
 cleanup_windows_resources() {
+    if [ "${WINDOWS_CLEANUP_DONE}" == "true" ]; then
+        return
+    fi
     if [ "${ACCEPT_WINDOWS_EULA}" != "true" ]; then
         return
     fi
-    cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}"
+    WINDOWS_CLEANUP_DONE=true
+    if [ -z "${CREATED_GOLDEN_NAMESPACE}" ] && [ -f "${RESULTS_DIR}/.windows_setup_state" ]; then
+        # shellcheck disable=SC1090
+        . "${RESULTS_DIR}/.windows_setup_state"
+    fi
+    if [ "${CREATED_GOLDEN_NAMESPACE}" == "true" ]; then
+        cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}"
+    else
+        echo "Windows namespace was not created by this run — selective labeled cleanup only."
+        cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}" selective
+    fi
 }
 
 # Set once summarization has produced a ConfigMap so a late SIGTERM during
@@ -259,8 +275,21 @@ cleanup_and_forward_signal() {
     exit 1
 }
 
-# Set trap to cleanup and forward signals
+# Also clean Windows resources on ordinary nonzero exits (suite failures under set -e).
+# Preserve the original status; INT/TERM path above exits 1 after its own cleanup.
+entrypoint_exit_cleanup() {
+    local ec=$?
+    if [[ -n "${PROGRESS_WATCHER_PID}" ]] && kill -0 "${PROGRESS_WATCHER_PID}" 2>/dev/null; then
+        kill "${PROGRESS_WATCHER_PID}" 2>/dev/null || true
+        wait "${PROGRESS_WATCHER_PID}" 2>/dev/null || true
+    fi
+    cleanup_windows_resources
+    exit "${ec}"
+}
+
+# Set traps: signals for graceful suite stop; EXIT for suite failures and normal end.
 trap cleanup_and_forward_signal INT TERM
+trap entrypoint_exit_cleanup EXIT
 
 TEST_SUITES=${TEST_SUITES:-"compute,network,storage,ssp,tier2"}
 if ! resolve_test_suites "${TEST_SUITES}"; then
@@ -443,7 +472,7 @@ readonly EXIT_WINDOWS_SKIP=2
 WINDOWS_SETUP_SCRIPT="${SCRIPT_DIR}/windows/setup-golden-image.sh"
 if [ -f "${WINDOWS_SETUP_SCRIPT}" ]; then
   # Tool-managed image creation is expensive. Skip it when Tier-2 Windows is not selected.
-  # Existing Ready DataSources (BYOI / prior runs) are still detected by tier2 itself.
+  # Existing Ready BYOI DataSources are still detected by tier2 itself.
   if [ "${DRY_RUN}" == "true" ]; then
     echo "Skipping Windows golden image setup (DRY_RUN=true)."
   elif ! tier2_windows_setup_needed; then
@@ -455,11 +484,15 @@ if [ -f "${WINDOWS_SETUP_SCRIPT}" ]; then
     export ACCEPT_WINDOWS_EULA
     WINDOWS_SETUP_EXIT=0
     bash "${WINDOWS_SETUP_SCRIPT}" || WINDOWS_SETUP_EXIT=$?
+    if [ -f "${RESULTS_DIR}/.windows_setup_state" ]; then
+      # shellcheck disable=SC1090
+      . "${RESULTS_DIR}/.windows_setup_state"
+    fi
     case ${WINDOWS_SETUP_EXIT} in
       0)
         ;;
       "${EXIT_WINDOWS_SKIP}")
-        echo "WARNING: Windows golden image setup skipped (missing prerequisite). Windows tests will be skipped."
+        echo "WARNING: Windows golden image setup skipped (missing prerequisite or incomplete BYOI). Windows tests will be skipped."
         echo "All other test suites will continue normally."
         unset ACCEPT_WINDOWS_EULA
         # Drop Windows that was only implied by EULA so Tier-1-only jobs do not

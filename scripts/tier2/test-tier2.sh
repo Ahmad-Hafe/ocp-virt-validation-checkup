@@ -262,10 +262,13 @@ DS_READY="$(oc get datasource "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPAC
   -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
 DS_LABEL="$(oc get datasource "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
   -o jsonpath='{.metadata.labels.app}' 2>/dev/null || true)"
+DV_PHASE="$(oc get dv "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+  -o jsonpath='{.status.phase}' 2>/dev/null || true)"
 if [ "${DS_LABEL}" == "ocp-virt-validation" ] && [ "${ACCEPT_WINDOWS_EULA}" != "true" ]; then
   echo "WARNING: Found stale tool-managed DataSource from a previous run. Cleaning up..."
   cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}" selective
   DS_READY=""
+  DV_PHASE=""
 fi
 
 # Generate OS login configuration.
@@ -289,13 +292,23 @@ os_login_param = {
 }
 PYEOF
 
+# BYOI contract must match the cnv-tests fixture: Ready DataSource AND a
+# same-named Succeeded DataVolume (PVC-only Ready DataSources are not enough).
+BYOI_READY=false
+if [ "${DS_READY}" == "True" ] && [ "${DS_LABEL}" != "ocp-virt-validation" ]; then
+  if [ "${DV_PHASE}" == "Succeeded" ]; then
+    BYOI_READY=true
+  else
+    echo "WARNING: BYOI DataSource is Ready but DataVolume '${GOLDEN_IMAGE_NAME}' is not Succeeded (phase: ${DV_PHASE:-missing})."
+    echo "Windows tests require a Succeeded DataVolume; excluding @windows tests."
+  fi
+fi
+
 # Image is usable when:
 # - EULA tool-managed path is active (setup already ran, or dry-run discovery), or
-# - BYOI DataSource is Ready and not a stale tool-managed leftover.
+# - BYOI Ready DataSource + Succeeded DataVolume (not a stale tool-managed leftover).
 WINDOWS_IMAGE_AVAILABLE=false
-if [ "${ACCEPT_WINDOWS_EULA}" == "true" ]; then
-  WINDOWS_IMAGE_AVAILABLE=true
-elif [ "${DS_READY}" == "True" ] && [ "${DS_LABEL}" != "ocp-virt-validation" ]; then
+if [ "${ACCEPT_WINDOWS_EULA}" == "true" ] || [ "${BYOI_READY}" == "true" ]; then
   WINDOWS_IMAGE_AVAILABLE=true
 fi
 
