@@ -16,8 +16,6 @@ Redesign `TEST_SUITES` so partners select coverage by **domain** (Storage / Comp
 Selecting `storage` runs full storage self-validation: Tier-1 + Tier-2 storage.  
 Accepting the Windows EULA also adds Windows tests.
 
-Tier-1 / Tier-2 stay available for advanced use and automation, but are not the primary partner-facing filter.
-
 ![SIG-first filtering](images/sig-first-test-suites-proposal.jpg)
 
 ## Motivation
@@ -32,13 +30,10 @@ As a storage partner, I want selecting **Storage** to run full storage self-vali
 
 As a partner who accepts the Windows EULA, I want Windows tests included without understanding the Tier-2 blob.
 
-As an advanced user, I still want to run Tier-1 only or Tier-2 only when needed.
-
 ## Goals
 
 - Domain selection = full domain self-validation (`storage` → Tier-1 + Tier-2 storage)
 - Windows added when the EULA is accepted
-- Keep `tier1/<sig>` and `tier2/<sig>` for advanced / API use
 - Do not lead the UI with “Tier 1 / Tier 2” (or Basic / Complete)
 
 ---
@@ -54,15 +49,6 @@ The partner picks one or more domains in the UI. The tool expands each domain to
 | Compute | Tier-1 compute + Tier-2 compute |
 | Network | Tier-1 network + Tier-2 network |
 
-Advanced users can still pin a single layer:
-
-```bash
-TEST_SUITES=storage                          # full storage
-TEST_SUITES=tier1/storage                    # Tier-1 only
-TEST_SUITES=tier2/storage                    # Tier-2 only
-TEST_SUITES=tier1/storage,tier2/storage,tier2/windows
-```
-
 ```mermaid
 flowchart TD
     A["Partner selects domain(s)"] --> B{"Accept Windows EULA?"}
@@ -76,34 +62,26 @@ Shared parsing lives in [`scripts/test-suites.sh`](https://github.com/openshift-
 
 ## Suite Reference
 
-| Suite | What runs |
-|-------|-----------|
-| `storage` / `compute` / `network` | `tier1/<sig>` + `tier2/<sig>` |
-| `ssp` | `tier1/ssp` |
-| `tier1/compute` | KubeVirt `sig-compute` |
-| `tier1/network` | KubeVirt `sig-network` |
-| `tier1/storage` | KubeVirt `sig-storage` + `StorageCritical` |
-| `tier1/ssp` | ssp-operator tests |
-| `tier2/compute` | OVT `tests/virt/` + `conformance` |
-| `tier2/storage` | OVT `tests/storage/` + `conformance` |
-| `tier2/network` | OVT `tests/network/` + `conformance` |
-| `tier2/infrastructure` | OVT `tests/infrastructure/` + `conformance` |
-| `tier2/windows` | OVT `conformance` + `windows` (golden-image gated) |
-| `tier2` | All Tier-2 path modules; does **not** include Windows by itself |
+| Domain | What runs |
+|--------|-----------|
+| `storage` | KubeVirt storage (Tier-1) + OVT `tests/storage/` (Tier-2) |
+| `compute` | KubeVirt compute (Tier-1) + OVT `tests/virt/` (Tier-2) |
+| `network` | KubeVirt network (Tier-1) + OVT `tests/network/` (Tier-2) |
+| `ssp` | ssp-operator tests (Tier-1) |
 
-There is no `tier1/windows`. Windows is Tier-2 only.
+Windows is added when `ACCEPT_WINDOWS_EULA=true` (Tier-2 only; golden-image gated).
 
 ---
 
 ## Windows and EULA
 
-`ACCEPT_WINDOWS_EULA=true` always adds `tier2/windows`.
+`ACCEPT_WINDOWS_EULA=true` always adds Windows coverage.
 
 | Input | Behavior |
 |-------|----------|
 | `storage` | Tier-1 + Tier-2 storage |
 | `storage` + EULA | Tier-1 + Tier-2 storage + Windows |
-| `tier2/windows` without golden image | Fail (no green empty run) |
+| Windows without golden image | Fail (no green empty run) |
 
 When Windows runs together with other Tier-2 path SIGs, Tier-2 is split into two phases (path-scoped non-Windows, then cross-module Windows) and the JUnit results are merged.
 
@@ -113,8 +91,6 @@ When Windows runs together with other Tier-2 path SIGs, Tier-2 is split into two
 
 Bare `storage` / `compute` / `network` change meaning from **Tier-1 only** to **Tier-1 + Tier-2**. That is intentional and fixes [CNV-100623](https://redhat.atlassian.net/browse/CNV-100623).
 
-Jobs that need Tier-1 only must use `tier1/<sig>`.
-
 Legacy `tier2` still means unrestricted Tier-2 path modules and does not include Windows by itself. The default suite list keeps the same overall coverage intent as today.
 
 ---
@@ -123,7 +99,7 @@ Legacy `tier2` still means unrestricted Tier-2 path modules and does not include
 
 | Risk | Mitigation |
 |------|------------|
-| Existing jobs expect bare `storage` = Tier-1 only | Document the change; use `tier1/storage` for Tier-1 only |
+| Existing jobs expect bare `storage` = Tier-1 only | Document the intentional behavior change in release notes |
 | UI labels imply “complete” product validation | Use domain names; avoid Basic / Complete branding |
 | Windows + path SIGs miss tests | Split phases and merge JUnit |
 | Windows without golden image | Hard fail with a clear message |
