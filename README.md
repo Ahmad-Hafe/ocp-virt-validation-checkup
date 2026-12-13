@@ -282,7 +282,12 @@ oc apply -f manifests/windows/golden-image.yaml
 oc get dv win2k22 -n validation-os-images -o jsonpath='{.status.phase}{"\n"}'
 oc get datasource win2k22 -n validation-os-images -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}{"\n"}'
 ```
-3. Run the tool normally (no `ACCEPT_WINDOWS_EULA` needed). Your resources are not deleted after tests.
+3. Select Windows explicitly (BYOI alone does not enable it). Include `tier2/windows` in `TEST_SUITES` (no `ACCEPT_WINDOWS_EULA` needed for BYOI). Your resources are not deleted after tests:
+```bash
+podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
+    -e TEST_SUITES=storage,tier2/windows \
+    ${OCP_VIRT_VALIDATION_IMAGE} generate | oc apply -f -
+```
 
 **1b — Install from ISO via Tekton (explicit EULA):**
 
@@ -353,7 +358,7 @@ $ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
 3. The pipeline downloads the ISO and installs Windows Server 2022 with OpenSSH, QEMU guest agent, and firewall disabled
 4. A DataSource (`win2k22`) is created backed by the output PVC
 5. A temporary VM (`win-ssh-verify-*`) boots from the golden image to verify SSH (port 22) is reachable. If verification fails the entire checkup aborts — check `C:\post-update.log` inside the golden image for diagnosis.
-6. When `tier2/windows` is selected (explicitly or via `ACCEPT_WINDOWS_EULA=true`), Windows conformance tests run if a golden image is available; otherwise `@pytest.mark.windows` tests are excluded. Legacy `tier2` alone does not select Windows.
+6. When `tier2/windows` is selected (explicitly or via `ACCEPT_WINDOWS_EULA=true`), Windows conformance tests run if a golden image is available. Windows-only with no image fails the Tier-2 suite (recorded in JUnit). Mixed path+Windows without an image excludes `@windows` and continues. Legacy `tier2` alone does not select Windows.
 7. After tests complete, the entire `validation-os-images` namespace is deleted
 
 **Note:** The initial Windows image creation takes approximately 1-2 hours (up to 3 hours on slow networks).

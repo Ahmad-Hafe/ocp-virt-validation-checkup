@@ -79,9 +79,33 @@ sanitize_url_for_log() {
     echo "<empty>"
     return
   fi
-  # Strip userinfo, query, and fragment; keep scheme://host/path only.
+  # Prefer urllib so userinfo with '@' / mixed-case schemes cannot leak.
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import sys
+from urllib.parse import urlsplit, urlunsplit
+u = sys.argv[1]
+try:
+    p = urlsplit(u)
+    host = p.hostname or ""
+    if p.port:
+        host = f"{host}:{p.port}"
+    out = urlunsplit((p.scheme, host, p.path, "", ""))
+    redacted = bool(p.username or p.password or p.query or p.fragment or ("@" in (p.netloc or "")))
+    if not out or out == ":///":
+        print("<redacted>")
+    elif redacted:
+        print(f"{out} <redacted>")
+    else:
+        print(out)
+except Exception:
+    print("<redacted>")
+' "${url}"
+    return
+  fi
+  # Fallback: case-insensitive strip of userinfo + query/fragment.
   local sanitized
-  sanitized=$(printf '%s' "${url}" | sed -E 's#^(https?://)([^/@]+@)#\1#; s#[?#].*$##')
+  sanitized=$(printf '%s' "${url}" | sed -E 's#^[Hh][Tt][Tt][Pp][Ss]?://[^/]*@##; s#[?#].*$##')
   if [ "${sanitized}" == "${url}" ] && [[ "${url}" != *"?"* && "${url}" != *"@"* ]]; then
     echo "${sanitized}"
   else
@@ -115,15 +139,20 @@ cleanup_pipeline_sa() {
     local query_ok=false
     for attempt in 1 2 3; do
       local get_err
-      get_err=$(oc get pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
-        --request-timeout="${OC_REQUEST_TIMEOUT}" -o name 2>&1) && {
+      if get_err=$(oc get pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+        --request-timeout="${OC_REQUEST_TIMEOUT}" -o name 2>&1); then
         pr_exists=true
-        pr_cond_status=$(oc get pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+        # Do not treat a failed status get as "still running" — that would skip SCC revoke.
+        if pr_cond_status=$(oc get pipelinerun "${PIPELINE_RUN_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
           --request-timeout="${OC_REQUEST_TIMEOUT}" \
-          -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}' 2>/dev/null || echo "")
-        query_ok=true
-        break
-      }
+          -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}' 2>/dev/null); then
+          query_ok=true
+          break
+        fi
+        pr_cond_status=""
+        [ "${attempt}" -lt 3 ] && sleep 2
+        continue
+      fi
       if echo "${get_err}" | grep -qiE 'not found|NotFound'; then
         pr_exists=false
         query_ok=true
@@ -1334,15 +1363,8 @@ if [ "${DS_READY}" == "True" ]; then
   DS_LABEL="$(oc get datasource "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
     --request-timeout="${OC_REQUEST_TIMEOUT}" \
     -o jsonpath='{.metadata.labels.app}' 2>/dev/null || true)"
-  if [ "${DS_LABEL}" == "ocp-virt-validation" ]; then
-    echo "DataSource '${GOLDEN_IMAGE_NAME}' already exists and is Ready (previous tool run)."
-    echo "Skipping golden image setup — using existing image."
-    echo ""
-    echo "=== Windows Server 2022 Golden Image Ready ==="
-    echo "DataSource: ${GOLDEN_IMAGE_NAME} (namespace: ${GOLDEN_IMAGE_NAMESPACE})"
-    exit 0
-  fi
   # Retry DV lookup so a transient API miss is not treated as missing.
+  # Tool-managed and BYOI both require Succeeded DV (Ready DS alone is not enough).
   DV_PHASE=""
   for _dv_attempt in 1 2 3; do
     DV_PHASE=$(oc get dv "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
@@ -1352,17 +1374,24 @@ if [ "${DS_READY}" == "True" ]; then
     [ "${_dv_attempt}" -lt 3 ] && sleep 2
   done
   if [ "${DV_PHASE}" != "Succeeded" ]; then
-    echo "WARNING: BYOI DataSource '${GOLDEN_IMAGE_NAME}' is Ready but DataVolume is not Succeeded (phase: ${DV_PHASE:-missing})."
+    echo "WARNING: DataSource '${GOLDEN_IMAGE_NAME}' is Ready but DataVolume is not Succeeded (phase: ${DV_PHASE:-missing})."
     echo "The Windows test fixture requires a Succeeded DataVolume named '${GOLDEN_IMAGE_NAME}' in '${GOLDEN_IMAGE_NAMESPACE}'."
-    echo "Import or create that DataVolume (see manifests/windows/golden-image.yaml Method 2)."
     echo "Skipping Windows tests only; other suites will continue."
+    write_windows_setup_state
     exit ${EXIT_WINDOWS_SKIP}
   fi
-  echo "DataSource '${GOLDEN_IMAGE_NAME}' already exists and is Ready (BYOI, DataVolume Succeeded)."
+  if [ "${DS_LABEL}" == "ocp-virt-validation" ]; then
+    echo "DataSource '${GOLDEN_IMAGE_NAME}' already exists and is Ready (previous tool run, DataVolume Succeeded)."
+  else
+    echo "DataSource '${GOLDEN_IMAGE_NAME}' already exists and is Ready (BYOI, DataVolume Succeeded)."
+  fi
   echo "Skipping golden image setup — using existing image."
   echo ""
   echo "=== Windows Server 2022 Golden Image Ready ==="
   echo "DataSource: ${GOLDEN_IMAGE_NAME} (namespace: ${GOLDEN_IMAGE_NAMESPACE})"
+  # Reuse path did not create the namespace — selective cleanup only.
+  CREATED_NAMESPACE=false
+  write_windows_setup_state
   exit 0
 fi
 

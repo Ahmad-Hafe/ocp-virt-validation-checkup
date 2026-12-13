@@ -264,8 +264,9 @@ DS_LABEL="$(oc get datasource "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPAC
   -o jsonpath='{.metadata.labels.app}' 2>/dev/null || true)"
 DV_PHASE="$(oc get dv "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
   -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-if [ "${DS_LABEL}" == "ocp-virt-validation" ] && [ "${ACCEPT_WINDOWS_EULA}" != "true" ]; then
-  echo "WARNING: Found stale tool-managed DataSource from a previous run. Cleaning up..."
+# Never delete from progress dry-run discovery — only the live Tier-2 run cleans stale images.
+if [ "${DRY_RUN}" != "true" ] && [ "${DS_LABEL}" == "ocp-virt-validation" ] && [ "${ACCEPT_WINDOWS_EULA}" != "true" ]; then
+  echo "WARNING: Found stale tool-managed DataSource from a previous run. Cleaning up labeled resources only..."
   cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}" selective
   DS_READY=""
   DV_PHASE=""
@@ -304,11 +305,16 @@ if [ "${DS_READY}" == "True" ] && [ "${DS_LABEL}" != "ocp-virt-validation" ]; th
   fi
 fi
 
-# Image is usable when:
-# - EULA tool-managed path is active (setup already ran, or dry-run discovery), or
-# - BYOI Ready DataSource + Succeeded DataVolume (not a stale tool-managed leftover).
+# Image is usable when Ready DS + Succeeded DV (BYOI or tool-managed), or during
+# EULA dry-run discovery before setup has created the image.
+IMAGE_READY=false
+if [ "${DS_READY}" == "True" ] && [ "${DV_PHASE}" == "Succeeded" ]; then
+  IMAGE_READY=true
+fi
 WINDOWS_IMAGE_AVAILABLE=false
-if [ "${ACCEPT_WINDOWS_EULA}" == "true" ] || [ "${BYOI_READY}" == "true" ]; then
+if [ "${IMAGE_READY}" == "true" ] || [ "${BYOI_READY}" == "true" ]; then
+  WINDOWS_IMAGE_AVAILABLE=true
+elif [ "${ACCEPT_WINDOWS_EULA}" == "true" ] && [ "${DRY_RUN}" == "true" ]; then
   WINDOWS_IMAGE_AVAILABLE=true
 fi
 
@@ -326,15 +332,27 @@ PYEOF
   WIN_IMAGE_FLAG="--tc=win_golden_image_name:${GOLDEN_IMAGE_NAME}"
 elif [ "${WINDOWS_REQUESTED}" == "true" ] && [ "${WINDOWS_IMAGE_AVAILABLE}" != "true" ]; then
   if tier2_windows_only; then
-    # Explicit Windows-only request with no image must not report a green empty run.
+    # Explicit Windows-only request with no image must not report a green empty run,
+    # and must not exit 1 under entrypoint set -e (that would drop Tier-1 ConfigMap).
     if [ "${DRY_RUN}" == "true" ]; then
       echo "WARNING: tier2/windows selected but no golden image is available (dry-run)."
       MARKERS="conformance and windows"
     else
       echo "ERROR: tier2/windows selected but no golden image is available."
-      echo "Provide a Ready BYOI DataSource or set ACCEPT_WINDOWS_EULA=true."
+      echo "Provide a Ready BYOI DataSource (Succeeded DV) or set ACCEPT_WINDOWS_EULA=true."
+      mkdir -p "${ARTIFACTS}"
+      cat > "${ARTIFACTS}/junit.results.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="pytest tests" tests="1" failures="1" errors="0" skipped="0">
+  <testsuite name="pytest-windows" tests="1" failures="1" errors="0" skipped="0">
+    <testcase classname="tier2.windows.setup" name="windows_image_missing">
+      <failure message="tier2/windows selected but no golden image is available">Provide a Ready BYOI DataSource with Succeeded DataVolume or set ACCEPT_WINDOWS_EULA=true.</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+EOF
       echo 1 > "${ARTIFACTS}/.exit_code"
-      exit 1
+      exit 0
     fi
   else
     echo "WARNING: tier2/windows selected but no golden image is available; Windows tests will be skipped"
@@ -448,29 +466,42 @@ read_exit_code_file() {
   fi
 }
 
-# When the Windows phase fails without test failures in XML (crash, missing
-# JUnit, infra error), write a synthetic failure into junit.windows.xml so the
-# later merge keeps path results visible while ConfigMap is not silently healthy.
-ensure_windows_phase_failure_junit() {
-  local win_exit="$1"
-  if [ "${win_exit}" == "0" ]; then
+# When a phase fails without failure/error cases in XML (crash, missing JUnit,
+# infra error), ensure a synthetic failure exists so merge/ConfigMap cannot look healthy.
+# If the file already has test cases but no failures, append one failure — do not wipe passes.
+ensure_phase_failure_junit() {
+  local junit_path="$1"
+  local phase_exit="$2"
+  local suite_name="$3"
+  local case_name="$4"
+  local reason="$5"
+  if [ "${phase_exit}" == "0" ]; then
     return 0
   fi
 
   .venv/bin/python -c "
+import os
 import sys
 import xml.etree.ElementTree as ET
 
-win_junit, win_exit, reason = sys.argv[1:4]
-win_exit = int(win_exit)
+junit_path, phase_exit, suite_name, case_name, reason = sys.argv[1:6]
+phase_exit = int(phase_exit)
 
-def has_reported_failures(path):
+def load_root(path):
+    if not os.path.exists(path):
+        return None
     try:
-        root = ET.parse(path).getroot()
+        return ET.parse(path).getroot()
     except Exception:
-        return False
-    suites = [root] if root.tag == 'testsuite' else list(root.findall('testsuite'))
-    for suite in suites:
+        return None
+
+def suites_of(root):
+    if root is None:
+        return []
+    return [root] if root.tag == 'testsuite' else list(root.findall('testsuite'))
+
+def has_reported_failures(root):
+    for suite in suites_of(root):
         if int(suite.get('failures') or 0) > 0 or int(suite.get('errors') or 0) > 0:
             return True
         for case in suite.findall('testcase'):
@@ -478,14 +509,41 @@ def has_reported_failures(path):
                 return True
     return False
 
-if has_reported_failures(win_junit):
+def count_tests(root):
+    total = 0
+    for suite in suites_of(root):
+        total += len(suite.findall('testcase'))
+        total += int(suite.get('tests') or 0)  # prefer explicit later
+    # Prefer attribute sums when present
+    attr_total = 0
+    for suite in suites_of(root):
+        attr_total += int(suite.get('tests') or 0)
+    return attr_total or total
+
+root = load_root(junit_path)
+if has_reported_failures(root):
+    sys.exit(0)
+
+if root is not None and count_tests(root) > 0:
+    # Keep existing cases; append a synthetic failure case.
+    suite = suites_of(root)[0]
+    case = ET.SubElement(suite, 'testcase', classname=f'tier2.{suite_name}.setup', name=case_name)
+    failure = ET.SubElement(case, 'failure', message=reason)
+    failure.text = f'{reason} (exit {phase_exit})'
+    suite.set('tests', str(int(suite.get('tests') or 0) + 1))
+    suite.set('failures', str(int(suite.get('failures') or 0) + 1))
+    if root.tag == 'testsuites':
+        root.set('tests', str(int(root.get('tests') or 0) + 1))
+        root.set('failures', str(int(root.get('failures') or 0) + 1))
+    ET.ElementTree(root).write(junit_path, xml_declaration=True, encoding='unicode')
+    print(f'Appended synthetic {suite_name} setup failure in {junit_path}')
     sys.exit(0)
 
 testsuites = ET.Element('testsuites', name='pytest tests', tests='1', failures='1', errors='0', skipped='0')
 suite = ET.SubElement(
     testsuites,
     'testsuite',
-    name='pytest-windows',
+    name=f'pytest-{suite_name}',
     tests='1',
     failures='1',
     errors='0',
@@ -494,15 +552,36 @@ suite = ET.SubElement(
 case = ET.SubElement(
     suite,
     'testcase',
-    classname='tier2.windows.setup',
-    name='windows_phase_setup',
+    classname=f'tier2.{suite_name}.setup',
+    name=case_name,
 )
 failure = ET.SubElement(case, 'failure', message=reason)
-failure.text = f'{reason} (exit {win_exit})'
-ET.ElementTree(testsuites).write(win_junit, xml_declaration=True, encoding='unicode')
-print(f'Recorded synthetic Windows setup failure in {win_junit}')
-" "${ARTIFACTS}/junit.windows.xml" "${win_exit}" \
-  "Windows phase failed without producing test failure details"
+failure.text = f'{reason} (exit {phase_exit})'
+ET.ElementTree(testsuites).write(junit_path, xml_declaration=True, encoding='unicode')
+print(f'Recorded synthetic {suite_name} setup failure in {junit_path}')
+" "${junit_path}" "${phase_exit}" "${suite_name}" "${case_name}" "${reason}"
+}
+
+ensure_windows_phase_failure_junit() {
+  ensure_phase_failure_junit \
+    "${ARTIFACTS}/junit.windows.xml" \
+    "$1" \
+    "windows" \
+    "windows_phase_setup" \
+    "Windows phase failed without producing test failure details"
+}
+
+ensure_path_phase_failure_junit() {
+  ensure_phase_failure_junit \
+    "${ARTIFACTS}/junit.phase1.xml" \
+    "$1" \
+    "path" \
+    "path_phase_setup" \
+    "Path phase failed without producing test failure details"
+  # Keep primary junit.results.xml in sync for the merge step.
+  if [ -f "${ARTIFACTS}/junit.phase1.xml" ]; then
+    cp "${ARTIFACTS}/junit.phase1.xml" "${ARTIFACTS}/junit.results.xml"
+  fi
 }
 
 merge_windows_junit_into_primary() {
@@ -869,8 +948,9 @@ if matched:
       WIN_EXIT=0
       echo 0 > "${ARTIFACTS}/.exit_code_windows"
     fi
-    # If Windows died without failure details, inject a synthetic failure first.
-    # Then merge so path results stay visible and ConfigMap is not silently healthy.
+    # Inject synthetic failures for phases that died without failure XML, then merge.
+    # Path-phase injection is required so a green Windows phase cannot hide a path crash.
+    ensure_path_phase_failure_junit "${PHASE1_EXIT}"
     ensure_windows_phase_failure_junit "${WIN_EXIT}"
     merge_windows_junit_into_primary
     if [ "${PHASE1_EXIT}" != "0" ]; then

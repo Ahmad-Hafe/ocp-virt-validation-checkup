@@ -79,6 +79,57 @@ func TestNonSplitRunIgnoresMissingPhaseMarkers(t *testing.T) {
 	}
 }
 
+func TestSplitPhasePathSyntheticFailureKeepsWindowsPassesVisible(t *testing.T) {
+	dir := t.TempDir()
+	tier2Dir := path.Join(dir, "tier2")
+	if err := os.Mkdir(tier2Dir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	// Runner injects a synthetic path failure when phase1 dies without failure XML,
+	// then merges Windows passes — ConfigMap must show Failures >= 1, not SetupFailure.
+	merged := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1" errors="0" skipped="0">
+  <testsuite name="pytest-path" tests="1" failures="1" errors="0" skipped="0">
+    <testcase classname="tier2.path.setup" name="path_phase_setup">
+      <failure>Path phase failed without producing test failure details</failure>
+    </testcase>
+  </testsuite>
+  <testsuite name="pytest-windows" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="tests.virt.test_win" name="test_win_ok"/>
+  </testsuite>
+</testsuites>`
+
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(path.Join(tier2Dir, name), []byte(content), 0644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	write(junitFileName, merged)
+	write(".exit_code", "1\n")
+	write(".exit_code_phase1", "1\n")
+	write(".exit_code_windows", "0\n")
+
+	result, err := NewResultMap(dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	suite, ok := result["tier2"]
+	if !ok {
+		t.Fatal("expected tier2 suite")
+	}
+	if suite.SetupFailure {
+		t.Fatal("synthetic path failure with Windows cases must not be SetupFailure")
+	}
+	if suite.Failures < 1 {
+		t.Fatalf("expected path synthetic failure visible, got failures=%d", suite.Failures)
+	}
+	if suite.Tests < 2 {
+		t.Fatalf("expected merged path+windows tests, got tests=%d", suite.Tests)
+	}
+}
+
 func TestSplitPhaseKeepsWindowsFailuresWithoutSetupFailure(t *testing.T) {
 	dir := t.TempDir()
 	tier2Dir := path.Join(dir, "tier2")
