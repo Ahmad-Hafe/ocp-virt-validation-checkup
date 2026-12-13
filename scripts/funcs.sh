@@ -331,9 +331,12 @@ get_virtctl() {
 #
 # Arguments:
 #   $1 - namespace to clean up
-#   $2 - "selective" → delete only objects labeled app=ocp-virt-validation;
-#        never delete the namespace (preserves customer BYOI / reused images).
-#        Any other mode on a tool-labeled namespace → delete the whole namespace.
+#   $2 - mode:
+#        "ephemeral" → revoke SCCs + remove pipeline leftovers only; keep DataSource/PVC/DV
+#                      (reuse path / end-of-run when this job did not create the namespace)
+#        "selective" → delete labeled objects including DataSource/PVC/DV; never delete namespace
+#                      (incomplete/stale leftover cleanup)
+#        anything else on a tool-labeled namespace → delete the whole namespace
 cleanup_golden_image_resources() {
   local ns="$1"
   local mode="${2:-}"
@@ -341,19 +344,32 @@ cleanup_golden_image_resources() {
   local ns_label
   ns_label="$(oc get namespace "${ns}" -o jsonpath='{.metadata.labels.app}' 2>/dev/null || true)"
 
+  if [ "${mode}" == "ephemeral" ]; then
+    echo "Ephemeral cleanup in ${ns}: revoke privileges / pipeline leftovers (image preserved)"
+    oc delete pipelinerun -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete configmap -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete pod -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete service -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc adm policy remove-scc-from-user privileged -z pipeline -n "${ns}" 2>/dev/null || true
+    oc adm policy remove-role-from-user edit -z pipeline -n "${ns}" 2>/dev/null || true
+    oc adm policy remove-scc-from-user anyuid -z openssh-msi-server -n "${ns}" 2>/dev/null || true
+    return 0
+  fi
+
   if [ "${mode}" == "selective" ]; then
     echo "Selective cleanup in ${ns}: labeled resources only (namespace preserved)"
-    oc delete datasource -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
-    oc delete datavolume -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
-    oc delete pvc -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
-    oc delete pipelinerun -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
-    oc delete configmap -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
-    oc delete rolebinding -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
-    oc delete role -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
-    oc delete sa -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
-    oc delete pod -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
-    oc delete service -l app=ocp-virt-validation -n "${ns}" 2>/dev/null || true
+    oc delete datasource -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete datavolume -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete pvc -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete pipelinerun -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete configmap -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete rolebinding -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete role -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete sa -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete pod -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
+    oc delete service -l app=ocp-virt-validation -n "${ns}" --wait=false 2>/dev/null || true
     oc adm policy remove-scc-from-user privileged -z pipeline -n "${ns}" 2>/dev/null || true
+    oc adm policy remove-scc-from-user anyuid -z openssh-msi-server -n "${ns}" 2>/dev/null || true
     return 0
   fi
 
@@ -361,6 +377,7 @@ cleanup_golden_image_resources() {
     echo "Cleaning up tool-managed namespace ${ns}..."
     oc delete namespace "${ns}" --wait=false 2>/dev/null || true
     oc adm policy remove-scc-from-user privileged -z pipeline -n "${ns}" 2>/dev/null || true
+    oc adm policy remove-scc-from-user anyuid -z openssh-msi-server -n "${ns}" 2>/dev/null || true
     oc delete clusterrolebinding -l app=ocp-virt-validation 2>/dev/null || true
   fi
 }

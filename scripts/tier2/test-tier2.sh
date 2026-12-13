@@ -252,10 +252,11 @@ fi
 # A golden image is available when either:
 # - ACCEPT_WINDOWS_EULA=true (tool creates golden image), or
 # - A user-provided (BYOI) DataSource exists and is Ready
-# A tool-labeled DataSource (app=ocp-virt-validation) without ACCEPT_WINDOWS_EULA
-# is treated as stale from a previous run and cleaned up, not reused as BYOI.
+# Tool-labeled Ready+Succeeded images are reusable (even without EULA) when
+# Windows is explicitly selected. Only incomplete leftovers are cleaned.
 MARKERS="conformance"
 WIN_IMAGE_FLAG=""
+WINDOWS_IMAGE_MISSING_FAIL=false
 GOLDEN_IMAGE_NAMESPACE="${GOLDEN_IMAGE_NAMESPACE:-validation-os-images}"
 GOLDEN_IMAGE_NAME="${GOLDEN_IMAGE_NAME:-win2k22}"
 DS_READY="$(oc get datasource "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
@@ -264,12 +265,16 @@ DS_LABEL="$(oc get datasource "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPAC
   -o jsonpath='{.metadata.labels.app}' 2>/dev/null || true)"
 DV_PHASE="$(oc get dv "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
   -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-# Never delete from progress dry-run discovery — only the live Tier-2 run cleans stale images.
-if [ "${DRY_RUN}" != "true" ] && [ "${DS_LABEL}" == "ocp-virt-validation" ] && [ "${ACCEPT_WINDOWS_EULA}" != "true" ]; then
-  echo "WARNING: Found stale tool-managed DataSource from a previous run. Cleaning up labeled resources only..."
-  cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}" selective
-  DS_READY=""
-  DV_PHASE=""
+# Never delete from progress dry-run. Never delete a Ready+Succeeded image.
+# Incomplete tool leftovers (not Ready or DV not Succeeded) may be cleaned.
+if [ "${DRY_RUN}" != "true" ] && [ "${DS_LABEL}" == "ocp-virt-validation" ]; then
+  if [ "${DS_READY}" != "True" ] || [ "${DV_PHASE}" != "Succeeded" ]; then
+    echo "WARNING: Incomplete tool-managed Windows leftover (Ready=${DS_READY:-false}, DV=${DV_PHASE:-missing}). Cleaning labeled resources only..."
+    cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}" selective
+    DS_READY=""
+    DV_PHASE=""
+    DS_LABEL=""
+  fi
 fi
 
 # Generate OS login configuration.
@@ -355,8 +360,13 @@ EOF
       exit 0
     fi
   else
-    echo "WARNING: tier2/windows selected but no golden image is available; Windows tests will be skipped"
+    # Mixed path + Windows without an image: run path tests, then record a
+    # visible Windows failure so the ConfigMap cannot look fully green.
+    echo "WARNING: tier2/windows selected but no golden image is available; path tests will run, Windows will be recorded as failed."
     MARKERS="conformance and not windows"
+    if [ "${DRY_RUN}" != "true" ]; then
+      WINDOWS_IMAGE_MISSING_FAIL=true
+    fi
   fi
 else
   # Windows not selected — exclude even if a golden image happens to exist.
@@ -872,11 +882,15 @@ print(f'Generated JUnit XML: 0 tests run, {deselected} deselected (counted as sk
   # Exclude any entries that also appear in TEST_FOCUS (those were not skipped).
   # Skip when exit code was 5: either the deselected count already includes these
   # (K_EXPR was set), or it's a genuine collection failure (K_EXPR was empty).
-  if [ -n "${TEST_SKIPS}" ] && [ "${TIER2_EXIT}" != "5" ]; then
+  if [ -n "${TEST_SKIPS}" ] && [ "${TIER2_EXIT}" != "5" ] && [ -f "${ARTIFACTS}/junit.results.xml" ]; then
     .venv/bin/python -c "
-import subprocess, sys, xml.etree.ElementTree as ET
+import os, subprocess, sys, xml.etree.ElementTree as ET
 
 junit_path = sys.argv[1]
+if not os.path.exists(junit_path):
+    print(f'Skipping TEST_SKIPS update: {junit_path} missing')
+    sys.exit(0)
+
 skip_entries = sys.argv[2].split('|')
 focus_entries = sys.argv[3].split('|') if sys.argv[3] else []
 
@@ -898,7 +912,11 @@ if ignored:
 print(f'Matched {len(matched)} real test(s) to mark as skipped: {skipped_names}')
 
 if matched:
-    tree = ET.parse(junit_path)
+    try:
+        tree = ET.parse(junit_path)
+    except ET.ParseError as exc:
+        print(f'Skipping TEST_SKIPS update: failed to parse {junit_path}: {exc}')
+        sys.exit(0)
     for ts in tree.iter('testsuite'):
         ts.set('tests', str(int(ts.get('tests', '0')) + len(matched)))
         ts.set('skipped', str(int(ts.get('skipped', '0')) + len(matched)))
@@ -960,5 +978,17 @@ if matched:
     else
       echo 0 > "${ARTIFACTS}/.exit_code"
     fi
+  fi
+
+  # Mixed path+Windows with no image: keep path results, record a visible Windows miss.
+  if [ "${WINDOWS_IMAGE_MISSING_FAIL}" == "true" ]; then
+    echo "Recording Windows image-missing failure alongside path results..."
+    ensure_phase_failure_junit \
+      "${ARTIFACTS}/junit.results.xml" \
+      "1" \
+      "windows" \
+      "windows_image_missing" \
+      "tier2/windows selected but no golden image is available"
+    echo 1 > "${ARTIFACTS}/.exit_code"
   fi
 fi

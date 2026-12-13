@@ -1501,8 +1501,16 @@ subjects:
 RBAC_EOF
 
 if oc get pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" &>/dev/null; then
-  echo "Found leftover PVC from a previous run — deleting and rebuilding."
-  oc delete pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" --wait=true
+  PVC_APP_LABEL="$(oc get pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" \
+    -o jsonpath='{.metadata.labels.app}' 2>/dev/null || true)"
+  if [ "${PVC_APP_LABEL}" == "ocp-virt-validation" ] || [ -z "${PVC_APP_LABEL}" ]; then
+    # Empty label: leftover from our pipeline before labeling; tool-labeled ns only reaches here.
+    echo "Found leftover PVC from a previous tool run — deleting and rebuilding."
+    oc delete pvc "${GOLDEN_IMAGE_NAME}" -n "${GOLDEN_IMAGE_NAMESPACE}" --wait=true
+  else
+    echo "ERROR: PVC '${GOLDEN_IMAGE_NAME}' exists with unexpected label app=${PVC_APP_LABEL}; refusing to delete."
+    exit 1
+  fi
 fi
 run_pipeline
 

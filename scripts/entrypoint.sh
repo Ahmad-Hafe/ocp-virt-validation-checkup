@@ -184,10 +184,8 @@ CURRENT_TEST_PID=""
 PROGRESS_WATCHER_PID=""
 
 # Cleanup Windows golden image resources.
-# Only clean up what the current run created.
-# EULA gate: if this run didn't create the namespace, don't touch it.
-# Ownership: whole-namespace delete only when setup recorded CREATED_GOLDEN_NAMESPACE=true;
-# otherwise selective labeled cleanup (never wipe a pre-existing tool-labeled image ns).
+# Ownership: whole-namespace delete only when setup recorded CREATED_GOLDEN_NAMESPACE=true.
+# Reuse path uses ephemeral cleanup (revoke/leftovers only) so the golden image stays.
 WINDOWS_CLEANUP_DONE=false
 CREATED_GOLDEN_NAMESPACE=""
 cleanup_windows_resources() {
@@ -205,8 +203,8 @@ cleanup_windows_resources() {
     if [ "${CREATED_GOLDEN_NAMESPACE}" == "true" ]; then
         cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}"
     else
-        echo "Windows namespace was not created by this run — selective labeled cleanup only."
-        cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}" selective
+        echo "Windows namespace was not created by this run — ephemeral cleanup only (image preserved)."
+        cleanup_golden_image_resources "${GOLDEN_IMAGE_NAMESPACE}" ephemeral
     fi
 }
 
@@ -606,17 +604,12 @@ if [ -d "${RESULTS_DIR}/.dry-run" ]; then
     rm -rf "${RESULTS_DIR}/.dry-run"
 fi
 
-# ================================
-# Windows Golden Image Cleanup
-# ================================
-cleanup_windows_resources
-
 # =========
 # Summarize
 # =========
+# Publish ConfigMap BEFORE Windows cleanup so a stuck delete / late SIGTERM
+# cannot drop Tier-1/Tier-2 results that already finished.
 # pipefail so tee cannot mask a failing junit_parser (see 04301066 on main).
-# Capture parser output first so SUMMARY_COMPLETE flips as soon as the
-# ConfigMap is published, before tee/tar (narrows late-SIGTERM race).
 set -o pipefail
 PARSER_EXIT=0
 SUMMARY_TMP="${RESULTS_DIR}/summary-log.txt.tmp"
@@ -631,6 +624,12 @@ fi
 set +e
 cat "${SUMMARY_TMP}" | tee "${RESULTS_DIR}/summary-log.txt"
 rm -f "${SUMMARY_TMP}"
+
+# ================================
+# Windows Golden Image Cleanup
+# ================================
+# After ConfigMap publish — best-effort, non-blocking deletes.
+cleanup_windows_resources
 
 # Archive after publishing results. Never fail the Job on archival errors once
 # the ConfigMap exists — that is what e2e waits on via Job Complete.
