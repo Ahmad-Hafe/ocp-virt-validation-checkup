@@ -87,11 +87,9 @@ When Windows runs together with other Tier-2 path SIGs, Tier-2 is split into two
 
 ---
 
-## Compatibility
+## Implementation
 
-Bare `storage` / `compute` / `network` change meaning from **Tier-1 only** to **Tier-1 + Tier-2**. That is intentional and fixes [CNV-100623](https://redhat.atlassian.net/browse/CNV-100623).
-
-Legacy `tier2` still means unrestricted Tier-2 path modules and does not include Windows by itself. The default suite list keeps the same overall coverage intent as today.
+[#116](https://github.com/openshift-cnv/ocp-virt-validation-checkup/pull/116) will be adjusted to match this design: domain values (`storage` / `compute` / `network`) expand to Tier-1 + Tier-2 for that SIG, and EULA adds Windows.
 
 ---
 
@@ -99,7 +97,6 @@ Legacy `tier2` still means unrestricted Tier-2 path modules and does not include
 
 | Risk | Mitigation |
 |------|------------|
-| Existing jobs expect bare `storage` = Tier-1 only | Document the intentional behavior change in release notes |
 | UI labels imply “complete” product validation | Use domain names; avoid Basic / Complete branding |
 | Windows + path SIGs miss tests | Split phases and merge JUnit |
 | Windows without golden image | Hard fail with a clear message |
@@ -109,5 +106,5 @@ Legacy `tier2` still means unrestricted Tier-2 path modules and does not include
 
 ## Related
 
-- [#116](https://github.com/openshift-cnv/ocp-virt-validation-checkup/pull/116) — TEST_SUITES filtering feature
+- [#116](https://github.com/openshift-cnv/ocp-virt-validation-checkup/pull/116) — TEST_SUITES filtering feature (to be aligned with this design)
 - [CNV-100623](https://redhat.atlassian.net/browse/CNV-100623) — storage filter too narrow
