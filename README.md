@@ -130,27 +130,31 @@ The default settings of the validation checkup can be modified before the execut
 
 #### Test Suites
 By default, the validation checkup will run all of the test suites.  
-Partners select suites by **domain** with `TEST_SUITES` (comma-separated):
+It is possible to configure a subset of the suites to run. The available test suites are:
+* `compute` - conformance tests with `sig-compute` label from the [KubeVirt](https://github.com/kubevirt/kubevirt/tree/main/tests) repository (Tier-1).
+* `network` - conformance tests with `sig-network` label from the [KubeVirt](https://github.com/kubevirt/kubevirt/tree/main/tests) repository (Tier-1).
+* `storage` - conformance tests with `sig-storage` label + tests with `StorageCritical` label from the [KubeVirt](https://github.com/kubevirt/kubevirt/tree/main/tests) repository (Tier-1).
+* `ssp` - tests from [ssp-operator](https://github.com/kubevirt/ssp-operator/tree/main/tests) repository (Tier-1 only; no Tier-2 ssp today).
+* `tier2` - Conformance tests from [openshift-virtualization-tests](https://github.com/RedHatQE/openshift-virtualization-tests) repository (one suite; all OVT modules marked `conformance`).
 
-**Domains** (full self-validation for that SIG — Tier-1 + Tier-2):
-* `storage` - KubeVirt `sig-storage` / `StorageCritical` + OVT `tests/storage/` (`conformance`)
-* `compute` - KubeVirt `sig-compute` + OVT `tests/virt/` (`conformance`)
-* `network` - KubeVirt `sig-network` + OVT `tests/network/` (`conformance`)
-* `ssp` - [ssp-operator](https://github.com/kubevirt/ssp-operator/tree/main/tests) (Tier-1 only; no Tier-2 ssp today)
+Optional filters (run only Tier-1 or only Tier-2 for a SIG):
+* `tier1/<sig>` - Tier-1 only (`compute`, `network`, `storage`, `ssp`)
+* `tier2/<sig>` - Tier-2 only for one OVT module (`compute`→`tests/virt`, `storage`, `network`, `infrastructure`, `windows`)
+
+Legacy flat names (`compute`, `storage`, …) stay **Tier-1 only**, same as before. Use `tier2` or `tier2/<sig>` to include Tier-2. Execution order stays: all selected Tier-1 SIGs, then **one** Tier-2 pytest run. Results / progress keep Tier-2 as a single suite.
 
 **Windows:** opt-in via `ACCEPT_WINDOWS_EULA=true` (adds `tier2/windows`) and/or an explicit `tier2/windows` selection. Requires a golden image (BYOI Ready DataSource + Succeeded DataVolume, or tool-managed setup).
 
-Examples:
+Example — Tier-1 compute/network plus full Tier-2:
 ```bash
-# Full storage self-validation
-$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e TEST_SUITES=storage ${OCP_VIRT_VALIDATION_IMAGE} generate
-
-# Storage + Windows (EULA)
-$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} \
-    -e TEST_SUITES=storage -e ACCEPT_WINDOWS_EULA=true ${OCP_VIRT_VALIDATION_IMAGE} generate
+$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e TEST_SUITES=compute,network,tier2 ${OCP_VIRT_VALIDATION_IMAGE} generate
 ```
 
-Advanced / explicit filters are also supported: `tier1/<sig>`, `tier2/<sig>`, and legacy `tier2` (all Tier-2 path modules; does **not** include Windows by itself).
+Example — Tier-1 storage only, or Tier-2 storage only:
+```bash
+$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e TEST_SUITES=tier1/storage ${OCP_VIRT_VALIDATION_IMAGE} generate
+$ podman run -e OCP_VIRT_VALIDATION_IMAGE=${OCP_VIRT_VALIDATION_IMAGE} -e TEST_SUITES=tier2/storage ${OCP_VIRT_VALIDATION_IMAGE} generate
+```
 
 **Note:** the value passed to `TEST_SUITES` should be comma-separated.
 

@@ -1,11 +1,14 @@
 #!/bin/bash
 # Shared TEST_SUITES parsing for generate.sh, entrypoint.sh, and test-tier2.sh.
 #
-# Domain aliases (partner-facing):
-#   storage|compute|network  → tier1/<sig> + tier2/<sig>
-#   ssp                      → tier1/ssp
-# Explicit:
-#   tier1/<sig>, tier2/<sig>, tier2 (path modules only; no Windows)
+# Legacy (unchanged meaning):
+#   compute|network|storage|ssp  → Tier-1 only for that SIG
+#   tier2                        → all Tier-2 path modules (no Windows by itself)
+# Explicit (optional filters):
+#   tier1/<sig>, tier2/<sig>     → Tier-1 only or Tier-2 only for a SIG
+#
+# Execution stays: all selected Tier-1 SIGs, then one Tier-2 pytest run.
+# Progress/UI keeps Tier-2 as a single suite ("tier2").
 #
 # After resolve_test_suites "$TEST_SUITES":
 #   RESOLVED_TIER1_SUITES     - comma-separated: compute,network,storage,ssp
@@ -112,7 +115,8 @@ validate_test_suites() {
 }
 
 # Resolve TEST_SUITES into RESOLVED_TIER1_SUITES / RESOLVED_TIER2_SUITES / PROGRESS_SUITES.
-# Domain aliases (compute/network/storage) expand to Tier-1 + Tier-2 for that SIG (SIG-first).
+# Bare compute/network/storage/ssp stay Tier-1 only (same as main). Use tier2/<sig>
+# for scoped Tier-2, or legacy tier2 for the full OVT conformance blob.
 resolve_test_suites() {
   local input="$1"
   RESOLVED_TIER1_SUITES=""
@@ -128,14 +132,9 @@ resolve_test_suites() {
   for token in "${_tokens[@]}"; do
     token="$(_trim "${token}")"
     case "${token}" in
-      compute|network|storage)
-        # Partner-facing domain selection: full SIG self-validation (Tier-1 + Tier-2).
+      compute|network|storage|ssp)
+        # Legacy flat tokens: Tier-1 only (ssp has no Tier-2 equivalent).
         _append_unique RESOLVED_TIER1_SUITES "${token}"
-        _append_unique RESOLVED_TIER2_SUITES "${token}"
-        ;;
-      ssp)
-        # No Tier-2 ssp equivalent today.
-        _append_unique RESOLVED_TIER1_SUITES "ssp"
         ;;
       tier2)
         # Legacy blob: unrestricted OVT module paths (same coverage as pre-filter

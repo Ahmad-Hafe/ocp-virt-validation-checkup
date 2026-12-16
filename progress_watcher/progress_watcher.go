@@ -403,12 +403,8 @@ func progressSuiteNames() []string {
 			add("tier2")
 		case strings.HasPrefix(token, "tier1/"):
 			add(strings.TrimPrefix(token, "tier1/"))
-		case token == "compute" || token == "network" || token == "storage":
-			// Domain aliases expand to Tier-1 + Tier-2 for that SIG.
-			add(token)
-			add("tier2")
 		default:
-			// ssp (and any other flat Tier-1-only alias)
+			// Flat tokens (compute/network/storage/ssp) are Tier-1 only.
 			add(token)
 		}
 	}
